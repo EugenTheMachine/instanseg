@@ -28,6 +28,12 @@ model:
   pretrained_backbone: true
   dropout: 0.0
   embedding_mode: "center-seed"
+  svd_compression: false
+  svd_rank: null
+  svd_mode: "relative_rank"
+  svd_relative_rank: 0.5
+  svd_target_reduction: null
+  svd_min_parameter_reduction: 0.05
 
 optimizer:
   type: "AdamW"

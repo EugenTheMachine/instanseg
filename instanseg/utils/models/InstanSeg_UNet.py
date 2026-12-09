@@ -7,6 +7,244 @@ from typing import Optional, Union, List, Tuple
 import torchvision.models as models
 
 
+class SVDDecomposedConv2d(nn.Module):
+    """A dense Conv2d represented by two standard Conv2d modules."""
+
+    def __init__(
+        self,
+        source: nn.Conv2d,
+        rank: int,
+        spatial_weight: torch.Tensor,
+        pointwise_weight: torch.Tensor,
+        source_bias: Optional[torch.Tensor],
+    ):
+        super().__init__()
+        self.in_channels = source.in_channels
+        self.out_channels = source.out_channels
+        self.rank = rank
+        self.kernel_size = source.kernel_size
+        self.stride = source.stride
+        self.padding = source.padding
+        self.dilation = source.dilation
+        self.padding_mode = source.padding_mode
+
+        self.spatial = nn.Conv2d(
+            source.in_channels,
+            rank,
+            source.kernel_size,
+            stride=source.stride,
+            padding=source.padding,
+            dilation=source.dilation,
+            groups=1,
+            bias=False,
+            padding_mode=source.padding_mode,
+        )
+        self.pointwise = nn.Conv2d(
+            rank,
+            source.out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
+            dilation=1,
+            groups=1,
+            bias=source_bias is not None,
+        )
+        self.spatial.to(dtype=source.weight.dtype, device=source.weight.device)
+        self.pointwise.to(dtype=source.weight.dtype, device=source.weight.device)
+        with torch.no_grad():
+            self.spatial.weight.copy_(spatial_weight)
+            self.pointwise.weight.copy_(pointwise_weight)
+            if source_bias is not None:
+                self.pointwise.bias.copy_(source_bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pointwise(self.spatial(x))
+
+
+def decompose_conv2d(
+    conv: nn.Conv2d,
+    rank: int,
+) -> SVDDecomposedConv2d:
+    """Replace a dense Conv2d with an exact or truncated SVD factorization."""
+    if conv.groups != 1:
+        raise ValueError(
+            f"SVD decomposition only supports groups=1, got groups={conv.groups}."
+        )
+    weight = conv.weight.detach()
+    matrix = weight.reshape(conv.out_channels, -1)
+    r_max = min(conv.out_channels, matrix.shape[1])
+    rank = int(rank)
+    if rank < 1 or rank > r_max:
+        raise ValueError(f"SVD rank must be in [1, {r_max}], got {rank}.")
+
+    matrix_dtype = matrix.dtype
+    svd_dtype = (
+        torch.float64
+        if matrix_dtype in (torch.float16, torch.bfloat16)
+        else matrix_dtype
+    )
+    u, singular_values, vh = torch.linalg.svd(
+        matrix.to(dtype=svd_dtype),
+        full_matrices=False,
+    )
+    spatial_weight = vh[:rank].reshape(rank, conv.in_channels, *conv.kernel_size)
+    pointwise_weight = (u[:, :rank] * singular_values[:rank]).reshape(
+        conv.out_channels,
+        rank,
+        1,
+        1,
+    )
+    spatial_weight = spatial_weight.to(dtype=matrix_dtype)
+    pointwise_weight = pointwise_weight.to(dtype=matrix_dtype)
+    bias = conv.bias.detach().clone() if conv.bias is not None else None
+    return SVDDecomposedConv2d(
+        conv,
+        rank,
+        spatial_weight,
+        pointwise_weight,
+        bias,
+    )
+
+
+def resolve_svd_rank(
+    conv: nn.Conv2d,
+    mode: str,
+    rank: Optional[Union[int, dict]],
+    relative_rank: float,
+    target_reduction: Optional[float],
+    min_parameter_reduction: float,
+) -> Optional[int]:
+    """Resolve and validate a rank for one dense Conv2d."""
+    original = conv.in_channels * conv.out_channels
+    original *= conv.kernel_size[0] * conv.kernel_size[1]
+    flattened = conv.in_channels * conv.kernel_size[0] * conv.kernel_size[1]
+    r_max = min(conv.out_channels, flattened)
+    mode = str(mode).lower()
+
+    if mode in ("fixed_rank", "fixed-rank", "rank"):
+        if isinstance(rank, dict):
+            shape_key = (
+                conv.in_channels,
+                conv.out_channels,
+                conv.kernel_size[0],
+                conv.kernel_size[1],
+            )
+            rank_mapping = rank
+            rank_value = rank_mapping.get(shape_key)
+            if rank_value is None:
+                rank_value = rank_mapping.get(
+                    f"{conv.in_channels}-{conv.out_channels}-"
+                    f"{conv.kernel_size[0]}x{conv.kernel_size[1]}"
+                )
+            rank = rank_value
+        if rank is None:
+            raise ValueError("SVD fixed_rank mode requires svd_rank.")
+        selected = int(rank)
+    elif mode in ("relative_rank", "relative-rank", "relative"):
+        if not 0.0 < float(relative_rank) <= 1.0:
+            raise ValueError("svd_relative_rank must be in (0, 1].")
+        selected = max(1, int(float(relative_rank) * r_max))
+    elif mode in ("target_reduction", "target-reduction", "reduction"):
+        if target_reduction is None:
+            raise ValueError("SVD target_reduction mode requires svd_target_reduction.")
+        q = float(target_reduction)
+        if not 0.0 <= q < 1.0:
+            raise ValueError("svd_target_reduction must be in [0, 1).")
+        denominator = flattened + conv.out_channels
+        selected = int((1.0 - q) * original / denominator)
+        if selected < 1:
+            return None
+        selected = min(selected, r_max)
+        decomposed_target = selected * denominator
+        if 1.0 - decomposed_target / original + 1e-12 < q:
+            return None
+    else:
+        raise ValueError(
+            f"Unsupported SVD mode '{mode}'. "
+            "Use fixed_rank, relative_rank, or target_reduction."
+        )
+
+    selected = max(1, min(selected, r_max))
+    decomposed = selected * (flattened + conv.out_channels)
+    actual_reduction = 1.0 - decomposed / original
+    if actual_reduction + 1e-12 < float(min_parameter_reduction):
+        return None
+    return selected
+
+
+def apply_svd_compression(
+    model: nn.Module,
+    enabled: bool = False,
+    rank: Optional[Union[int, dict]] = None,
+    mode: str = "relative_rank",
+    relative_rank: float = 0.5,
+    target_reduction: Optional[float] = None,
+    min_parameter_reduction: float = 0.05,
+) -> dict:
+    """Apply SVD decomposition recursively to eligible dense Conv2d modules."""
+    report = {
+        "compressed": [],
+        "skipped": [],
+    }
+    if not enabled:
+        return report
+
+    def visit(parent: nn.Module, prefix: str = "") -> None:
+        for name, child in list(parent._modules.items()):
+            if child is None:
+                continue
+            full_name = f"{prefix}.{name}" if prefix else name
+            if isinstance(child, nn.Conv2d):
+                if child.groups != 1:
+                    report["skipped"].append({
+                        "name": full_name,
+                        "reason": "grouped or depthwise convolution",
+                    })
+                else:
+                    selected = resolve_svd_rank(
+                        child,
+                        mode,
+                        rank,
+                        relative_rank,
+                        target_reduction,
+                        min_parameter_reduction,
+                    )
+                    if selected is None:
+                        reason = (
+                            "infeasible target reduction"
+                            if str(mode).lower() in ("target_reduction", "target-reduction", "reduction")
+                            else "no meaningful parameter reduction"
+                        )
+                        report["skipped"].append({
+                            "name": full_name,
+                            "reason": reason,
+                        })
+                    else:
+                        orig_params = (
+                            child.in_channels
+                            * child.out_channels
+                            * child.kernel_size[0]
+                            * child.kernel_size[1]
+                        )
+                        svd_params = selected * (
+                            child.in_channels * child.kernel_size[0] * child.kernel_size[1]
+                            + child.out_channels
+                        )
+                        parent._modules[name] = decompose_conv2d(child, selected)
+                        report["compressed"].append({
+                            "name": full_name,
+                            "rank": selected,
+                            "original_params": orig_params,
+                            "compressed_params": svd_params,
+                            "reduction": 1.0 - svd_params / orig_params,
+                        })
+                continue
+            visit(child, full_name)
+
+    visit(model)
+    return report
+
+
 # =====================================================================
 # 1. BASE HELPER FUNCTIONS & PARENT BASE CLASS
 # =====================================================================
@@ -536,6 +774,12 @@ class InstanSeg_UNet(UNet):
         dropout=0,
         act="ReLu",
         model_type="instanseg_unet",
+        svd_compression=False,
+        svd_rank=None,
+        svd_mode="relative_rank",
+        svd_relative_rank=0.5,
+        svd_target_reduction=None,
+        svd_min_parameter_reduction=0.05,
         **kwargs,
     ):
         super().__init__()
@@ -569,6 +813,16 @@ class InstanSeg_UNet(UNet):
             Decoder(layers, out_channel, norm, act, decoder_block=decoder_block)
             for out_channel in out_channels
         ])
+
+        self.svd_compression_report = apply_svd_compression(
+            self,
+            enabled=bool(svd_compression),
+            rank=svd_rank,
+            mode=svd_mode,
+            relative_rank=svd_relative_rank,
+            target_reduction=svd_target_reduction,
+            min_parameter_reduction=svd_min_parameter_reduction,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         divisor = 2 ** (len(self.encoder) - 1)
@@ -624,6 +878,12 @@ class UNetV3(InstanSeg_UNet):
         dropout=0,
         act="GELU",
         model_type="unet_v3",
+        svd_compression=False,
+        svd_rank=None,
+        svd_mode="relative_rank",
+        svd_relative_rank=0.5,
+        svd_target_reduction=None,
+        svd_min_parameter_reduction=0.05,
         **kwargs,
     ):
         super().__init__(
@@ -634,6 +894,12 @@ class UNetV3(InstanSeg_UNet):
             dropout=dropout,
             act=act,
             model_type=model_type,
+            svd_compression=svd_compression,
+            svd_rank=svd_rank,
+            svd_mode=svd_mode,
+            svd_relative_rank=svd_relative_rank,
+            svd_target_reduction=svd_target_reduction,
+            svd_min_parameter_reduction=svd_min_parameter_reduction,
             **kwargs,
         )
 

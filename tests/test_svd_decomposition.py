@@ -155,3 +155,20 @@ class TestSVDConvDecomposition:
         loss = y_comp.sum()
         loss.backward()
         assert any(p.grad is not None for p in compressed.parameters())
+
+    def test_ranking_strategy_config_validation(self):
+        from instanseg.instanseg_model import InstanSegModel
+
+        for strategy in ("post-training", "fine-tuned", "pre-training"):
+            m = InstanSegModel(
+                model_name="unet_v3",
+                svd_compression=True,
+                ranking_strategy=strategy,
+                ft_epochs=3,
+                ft_lr=1e-4,
+            )
+            m._validate_config()
+
+        bad = InstanSegModel(model_name="unet_v3", ranking_strategy="invalid")
+        with pytest.raises(ValueError, match="ranking_strategy"):
+            bad._validate_config()

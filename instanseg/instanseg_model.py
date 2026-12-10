@@ -28,6 +28,24 @@ from instanseg.utils.loss.instanseg_loss import (
 from instanseg.utils.AI_utils import train_epoch
 
 
+def count_model_parameters(model: torch.nn.Module) -> Tuple[int, int, int]:
+    """Return (U-Net parameters, MLP parameters, combined parameters)."""
+    mlp = getattr(model, "pixel_classifier", None)
+    if mlp is None:
+        nested_model = getattr(model, "model", None)
+        if nested_model is not None:
+            mlp = getattr(nested_model, "pixel_classifier", None)
+
+    mlp_param_ids = set()
+    if mlp is not None:
+        mlp_param_ids = {id(param) for param in mlp.parameters()}
+
+    mlp_params = sum(param.numel() for param in model.parameters() if id(param) in mlp_param_ids)
+    combined_params = sum(param.numel() for param in model.parameters())
+    unet_params = combined_params - mlp_params
+    return unet_params, mlp_params, combined_params
+
+
 def seed_everything(seed: int = 42):
     """Fixes all random seeds across Python, NumPy, PyTorch CPU and CUDA."""
     random.seed(seed)
@@ -229,6 +247,8 @@ class InstanSegModel:
         ft_epochs = int(self.config.get("model", {}).get("ft_epochs", 5))
         if ft_epochs < 0:
             raise ValueError(f"ft_epochs must be >= 0, got {ft_epochs}.")
+        if strategy == "fine-tuned" and ft_epochs == 0:
+            raise ValueError("ft_epochs must be > 0 when ranking_strategy='fine-tuned'.")
         ft_lr = float(self.config.get("model", {}).get("ft_lr", 0.0001))
         if ft_lr <= 0:
             raise ValueError(f"ft_lr must be > 0, got {ft_lr}.")
@@ -367,6 +387,16 @@ class InstanSegModel:
         )
 
         self.model.to(self.device)
+
+        svd_enabled = bool(self.config["model"].get("svd_compression", False))
+        ranking_strategy = self.config["model"].get("ranking_strategy", "pre-training")
+        if svd_enabled and ranking_strategy == "fine-tuned":
+            unet_params, mlp_params, combined_params = count_model_parameters(self.model)
+            logger.info(
+                "UNCOMPRESSED MODEL PARAMETERS - "
+                f"U-Net: {unet_params:,} | MLP: {mlp_params:,} | "
+                f"Combined: {combined_params:,}"
+            )
 
         def loss_fn(*args_fn, **kwargs_fn):
             return instanseg_loss_instance.forward(*args_fn, **kwargs_fn)
@@ -713,7 +743,14 @@ class InstanSegModel:
             _compress_in_place()
             _run_test_eval("TEST RESULTS (COMPRESSED)")
         elif svd_enabled and ranking_strategy == "fine-tuned":
+            _run_test_eval("TEST RESULTS (UNCOMPRESSED)")
             _compress_in_place()
+            unet_params, mlp_params, combined_params = count_model_parameters(self.model)
+            logger.info(
+                "COMPRESSED MODEL PARAMETERS - "
+                f"U-Net: {unet_params:,} | MLP: {mlp_params:,} | "
+                f"Combined: {combined_params:,}"
+            )
             ft_epochs = int(self.config["model"].get("ft_epochs", 5))
             ft_lr = float(self.config["model"].get("ft_lr", 0.0001))
             if ft_epochs > 0:
@@ -722,22 +759,59 @@ class InstanSegModel:
                     lr=ft_lr,
                     weight_decay=float(self.config["optimizer"].get("weight_decay", 0.0001)),
                 )
+                ft_best_val_loss = float("inf")
+                ft_best_state = copy.deepcopy(self.model.state_dict())
                 logger.info(f"Fine-tuning compressed model for {ft_epochs} epochs at lr={ft_lr}")
                 for ft_epoch in range(1, ft_epochs + 1):
-                    self.model.train()
-                    ft_losses = []
-                    for img_b, lbl_b, _ in tqdm(train_loader, desc=f"Fine-tune {ft_epoch}/{ft_epochs}", disable=False):
-                        img_b = img_b.to(self.device)
-                        lbl_b = lbl_b.to(self.device)
-                        ft_optimizer.zero_grad()
-                        with torch.amp.autocast(device_type=self.device.type, dtype=torch.float16, enabled=use_amp):
-                            out = self.model(img_b)
-                            loss = loss_fn(out, lbl_b.clone()).mean()
-                        scaler.scale(loss).backward()
-                        scaler.step(ft_optimizer)
-                        scaler.update()
-                        ft_losses.append(loss.detach().cpu().item())
-                    logger.info(f"Fine-tune epoch {ft_epoch}/{ft_epochs} - Loss: {float(np.mean(ft_losses)):.4f}")
+                    logger.info(f"FINE-TUNE EPOCH {ft_epoch}/{ft_epochs}")
+                    ft_train_loss, _ = train_epoch(
+                        train_model=self.model,
+                        train_device=self.device,
+                        train_dataloader=train_loader,
+                        train_loss_fn=loss_fn,
+                        train_optimizer=ft_optimizer,
+                        args=args,
+                        scaler=scaler,
+                    )
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    gc.collect()
+
+                    self.model.eval()
+                    ft_val_losses = []
+                    ft_val_preds = []
+                    ft_val_targets = []
+                    with torch.no_grad():
+                        for img_b, lbl_b, _ in tqdm(val_loader, desc=f"Fine-tune Validation {ft_epoch}/{ft_epochs}", disable=False):
+                            img_b = img_b.to(self.device)
+                            lbl_b = lbl_b.to(self.device)
+                            with torch.amp.autocast(device_type=self.device.type, dtype=torch.float16, enabled=use_amp):
+                                out = self.model(img_b)
+                                loss = loss_fn(out, lbl_b.clone()).mean()
+                            ft_val_losses.append(loss.detach().cpu().item())
+                            if isinstance(out, list):
+                                out = out[0]
+                            for i in range(out.shape[0]):
+                                pred_mask = instanseg_loss_instance.postprocessing(out[i], max_seeds=max_seeds)
+                                ft_val_preds.append(pred_mask)
+                                ft_val_targets.append(lbl_b[i])
+
+                    ft_val_loss = float(np.mean(ft_val_losses))
+                    ft_val_metrics = compute_dataset_metrics(ft_val_targets, ft_val_preds)
+                    if ft_val_loss < ft_best_val_loss:
+                        ft_best_val_loss = ft_val_loss
+                        ft_best_state = copy.deepcopy(self.model.state_dict())
+                    logger.info(
+                        f"Fine-tune Epoch {ft_epoch}/{ft_epochs} Results - "
+                        f"Train Loss: {ft_train_loss:.4f} | "
+                        f"Val Loss: {ft_val_loss:.4f} | "
+                        f"Precision: {ft_val_metrics['precision']:.4f} | "
+                        f"Recall: {ft_val_metrics['recall']:.4f} | "
+                        f"Accuracy: {ft_val_metrics['accuracy']:.4f} | "
+                        f"F1: {ft_val_metrics['f1']:.4f}"
+                    )
+                self.model.load_state_dict(ft_best_state)
             _run_test_eval("TEST RESULTS (FINE-TUNED)")
         else:
             _run_test_eval("TEST RESULTS")

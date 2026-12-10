@@ -2,6 +2,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from instanseg.instanseg_model import count_model_parameters
 from instanseg.utils.models.InstanSeg_UNet import (
     SVDDecomposedConv2d,
     UNet,
@@ -156,6 +157,17 @@ class TestSVDConvDecomposition:
         loss.backward()
         assert any(p.grad is not None for p in compressed.parameters())
 
+    def test_parameter_count_split(self):
+        model = nn.Module()
+        model.encoder = nn.Linear(4, 4)
+        model.pixel_classifier = nn.Linear(4, 2)
+
+        unet_params, mlp_params, combined_params = count_model_parameters(model)
+
+        assert unet_params == 20
+        assert mlp_params == 10
+        assert combined_params == 30
+
     def test_ranking_strategy_config_validation(self):
         from instanseg.instanseg_model import InstanSegModel
 
@@ -172,3 +184,11 @@ class TestSVDConvDecomposition:
         bad = InstanSegModel(model_name="unet_v3", ranking_strategy="invalid")
         with pytest.raises(ValueError, match="ranking_strategy"):
             bad._validate_config()
+
+        zero_epochs = InstanSegModel(
+            model_name="unet_v3",
+            ranking_strategy="fine-tuned",
+            ft_epochs=0,
+        )
+        with pytest.raises(ValueError, match="ft_epochs"):
+            zero_epochs._validate_config()

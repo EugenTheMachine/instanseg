@@ -6,7 +6,7 @@ import yaml
 import torch
 import numpy as np
 from pathlib import Path
-from typing import Dict, Any, Optional, Union, List
+from typing import Dict, Any, Optional, Union, List, Tuple
 from tqdm.auto import tqdm
 
 from instanseg.utils.logger import get_logger

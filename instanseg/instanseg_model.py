@@ -61,6 +61,10 @@ def _load_default_config() -> Dict[str, Any]:
         },
         "model": {
             "model_name": "InstanSeg_UNet",
+            "r": 4,
+            "freeze_lora_encoder": False,
+            "freeze_decoder": False,
+            "freeze_mlp": False,
             "num_classes": 2,
             "freeze_backbone_epochs": 0,
             "pretrained_backbone": True,
@@ -169,6 +173,10 @@ class InstanSegModel:
             "use_amp": ("training", "amp"),
             "max_seeds": ("training", "max_seeds"),
             "model_name": ("model", "model_name"),
+            "r": ("model", "r"),
+            "freeze_lora_encoder": ("model", "freeze_lora_encoder"),
+            "freeze_decoder": ("model", "freeze_decoder"),
+            "freeze_mlp": ("model", "freeze_mlp"),
             "num_classes": ("model", "num_classes"),
             "freeze_backbone_epochs": ("model", "freeze_backbone_epochs"),
             "pretrained_backbone": ("model", "pretrained_backbone"),
@@ -200,8 +208,49 @@ class InstanSegModel:
                 # Store unmapped kwargs in model section or meta section
                 self.config["model"][k] = v
 
+    def _apply_lora_finetune_policy(self) -> None:
+        """Apply LoRA adapter and explicit decoder/MLP freezing policies."""
+        if self.model is None:
+            return
+
+        freeze_lora_encoder = bool(
+            self.config["model"].get("freeze_lora_encoder", False)
+        )
+        freeze_decoder = bool(self.config["model"].get("freeze_decoder", False))
+        freeze_mlp = bool(self.config["model"].get("freeze_mlp", False))
+
+        if not (freeze_lora_encoder or freeze_decoder or freeze_mlp):
+            return
+
+        if freeze_lora_encoder:
+            for parameter in self.model.parameters():
+                parameter.requires_grad_(False)
+
+        encoder = getattr(self.model, "encoder", None)
+        if encoder is not None and hasattr(encoder, "set_lora_trainable"):
+            encoder.set_lora_trainable(lora=True, base=False)
+        elif encoder is not None:
+            for name, parameter in encoder.named_parameters():
+                if ".lora_A." in name or ".lora_B." in name:
+                    parameter.requires_grad_(True)
+
+        if freeze_decoder:
+            decoders = getattr(self.model, "decoders", None)
+            if decoders is not None:
+                for parameter in decoders.parameters():
+                    parameter.requires_grad_(False)
+
+        pixel_classifier = getattr(self.model, "pixel_classifier", None)
+        if freeze_mlp and pixel_classifier is not None:
+            for parameter in pixel_classifier.parameters():
+                parameter.requires_grad_(False)
+
     def _validate_config(self):
         """Validates configuration parameters."""
+        r = self.config["model"].get("r", 4)
+        if isinstance(r, bool) or not isinstance(r, int) or r < 1:
+            raise ValueError(f"r must be a positive integer, got {r!r}")
+
         tdr = float(self.config["preprocessing"]["train_data_ratio"])
         if not (0.0 < tdr <= 1.0):
             raise ValueError(f"train_data_ratio must be between 0.0 and 1.0, got {tdr}")
@@ -239,7 +288,18 @@ class InstanSegModel:
         self.model = instanseg_loss_instance.initialize_pixel_classifier(
             self.model, MLP_width=flat_cfg.get("mlp_width", 5)
         )
-        load_checkpoint(ckp_path, self.model, device=self.device)
+        checkpoint = load_checkpoint(
+            ckp_path, self.model, device=self.device, strict=False
+        )
+        source_state_dict = (
+            checkpoint.get("model_state_dict")
+            if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
+            else checkpoint.get("state_dict")
+            if isinstance(checkpoint, dict) and "state_dict" in checkpoint
+            else checkpoint
+        )
+        if hasattr(self.model, "load_unet_v3_state_dict"):
+            self.model.load_unet_v3_state_dict(source_state_dict)
         self.model.to(self.device)
 
     def train(self, **kwargs) -> List[Dict[str, Any]]:
@@ -310,8 +370,9 @@ class InstanSegModel:
         logger.info("Augmentation pipeline initialized")
         logger.info(f"Config: {self.config}")
 
-        # Instantiate model architecture
-        self.model = build_model_from_dict(flat_cfg, random_seed=seed)
+        # Reuse an already initialized checkpoint model; otherwise build a fresh model.
+        if self.model is None:
+            self.model = build_model_from_dict(flat_cfg, random_seed=seed)
 
         # Loss function
         instanseg_loss_instance = InstanSegLoss(
@@ -330,6 +391,7 @@ class InstanSegModel:
             self.model, MLP_width=flat_cfg.get("mlp_width", 5)
         )
 
+        self._apply_lora_finetune_policy()
         self.model.to(self.device)
 
         def loss_fn(*args_fn, **kwargs_fn):

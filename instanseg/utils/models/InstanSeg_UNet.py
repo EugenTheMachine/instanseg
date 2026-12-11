@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import math
 from typing import Optional, Union, List, Tuple
 import torchvision.models as models
 
@@ -60,6 +61,199 @@ def conv_norm_act(
     )
 
 
+class LoRAConv2D(nn.Conv2d):
+    """A Conv2d with a low-rank residual adapter."""
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride=1,
+        padding=0,
+        dilation=1,
+        groups=1,
+        bias=True,
+        padding_mode="zeros",
+        r: int = 4,
+        rank=None,
+        alpha=None,
+    ):
+        if rank is not None:
+            r = rank
+        kernel_size = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
+        if groups != 1:
+            raise ValueError("LoRAConv2D currently supports only groups == 1")
+
+        max_rank = min(in_channels, out_channels)
+        if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > max_rank:
+            raise ValueError(
+                f"LoRA rank must be in [1, {max_rank}], got rank={r}"
+            )
+
+        super().__init__(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+            padding_mode=padding_mode,
+        )
+
+        self.rank = r
+        self.alpha = float(r if alpha is None else alpha)
+        self.register_buffer("lora_rank", torch.tensor(r, dtype=torch.long))
+        self.register_buffer("lora_alpha", torch.tensor(self.alpha, dtype=torch.float32))
+        self.merged = False
+        self.register_buffer("merged_status", torch.tensor(False, dtype=torch.bool))
+
+        self.lora_A = nn.Conv2d(
+            in_channels,
+            r,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=1,
+            bias=False,
+            padding_mode=padding_mode,
+        )
+        self.lora_B = nn.Conv2d(
+            r,
+            out_channels,
+            kernel_size=1,
+            stride=1,
+            padding=0,
+            dilation=1,
+            groups=1,
+            bias=False,
+        )
+
+        nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B.weight)
+        self.weight.requires_grad_(False)
+        if self.bias is not None:
+            self.bias.requires_grad_(False)
+
+    @classmethod
+    def from_conv(cls, conv, rank=4, alpha=None):
+        if not isinstance(conv, nn.Conv2d):
+            raise TypeError(f"Expected nn.Conv2d, got {type(conv)}")
+        if conv.groups != 1:
+            raise ValueError("LoRAConv2D currently supports only groups == 1")
+
+        lora_conv = cls(
+            conv.in_channels,
+            conv.out_channels,
+            conv.kernel_size,
+            stride=conv.stride,
+            padding=conv.padding,
+            dilation=conv.dilation,
+            groups=conv.groups,
+            bias=(conv.bias is not None),
+            padding_mode=conv.padding_mode,
+            rank=rank,
+            alpha=alpha,
+        )
+        with torch.no_grad():
+            lora_conv.weight.copy_(conv.weight)
+            if conv.bias is not None:
+                lora_conv.bias.copy_(conv.bias)
+        lora_conv.weight.requires_grad_(False)
+        if lora_conv.bias is not None:
+            lora_conv.bias.requires_grad_(False)
+        return lora_conv
+
+    def compose_delta_weight(self):
+        if self.groups != 1:
+            raise ValueError("Cannot merge LoRAConv2D with groups != 1")
+
+        b_weight = self.lora_B.weight.detach().float().reshape(self.out_channels, self.rank)
+        a_weight = self.lora_A.weight.detach().float().reshape(
+            self.rank,
+            self.in_channels * self.kernel_size[0] * self.kernel_size[1],
+        )
+        delta = (b_weight @ a_weight).reshape_as(self.weight)
+        scale = self.alpha / self.rank
+        return scale * delta
+
+    def forward(self, input):
+        if self.merged:
+            return super().forward(input)
+        return super().forward(input) + (self.alpha / self.rank) * self.lora_B(self.lora_A(input))
+
+    def merge_weights(self):
+        if self.merged:
+            return self
+        delta = self.compose_delta_weight()
+        with torch.no_grad():
+            original_dtype = self.weight.dtype
+            merged_weight = self.weight.detach().float() + delta
+            self.weight.copy_(merged_weight.to(dtype=original_dtype))
+        self.merged = True
+        self.merged_status.fill_(True)
+        return self
+
+    def unmerge_weights(self):
+        if not self.merged:
+            return self
+        delta = self.compose_delta_weight()
+        with torch.no_grad():
+            original_dtype = self.weight.dtype
+            unmerged_weight = self.weight.detach().float() - delta
+            self.weight.copy_(unmerged_weight.to(dtype=original_dtype))
+        self.merged = False
+        self.merged_status.fill_(False)
+        return self
+
+    def get_lora_parameters(self):
+        return [self.lora_A.weight, self.lora_B.weight]
+
+    def merge(self):
+        return self.merge_weights()
+
+    def unmerge(self):
+        return self.unmerge_weights()
+
+    def extra_repr(self):
+        return (
+            f"{self.in_channels}, {self.out_channels}, kernel_size={self.kernel_size}, "
+            f"stride={self.stride}, rank={self.rank}, alpha={self.alpha}, merged={self.merged}"
+        )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        rank_key = prefix + "lora_rank"
+        alpha_key = prefix + "lora_alpha"
+        merged_key = prefix + "merged_status"
+        if rank_key in state_dict:
+            self.rank = int(state_dict[rank_key].item())
+        if alpha_key in state_dict:
+            self.alpha = float(state_dict[alpha_key].item())
+        if merged_key in state_dict:
+            self.merged = bool(state_dict[merged_key].item())
+
+
 class UNet(nn.Module):
     """Factory base class for the supported U-Net model types."""
 
@@ -71,7 +265,7 @@ class UNet(nn.Module):
 
             if model_type is None or not isinstance(model_type, str):
                 raise ValueError(
-                    "model_type must be specified as 'instanseg_unet', 'unet_v3', 'unet_v4', 'unet_v5', 'improved_unet', 'efficientunetb0', or 'convnext_unet'"
+                    "model_type must be specified as 'instanseg_unet', 'unet_v3', 'unet_v3_lora', 'unet_v4', 'unet_v5', 'improved_unet', 'efficientunetb0', or 'convnext_unet'"
                 )
 
             mt_lower = model_type.lower().replace("-", "_")
@@ -79,6 +273,8 @@ class UNet(nn.Module):
                 target_cls = InstanSeg_UNet
             elif mt_lower == "unet_v3":
                 target_cls = UNetV3
+            elif mt_lower == "unet_v3_lora":
+                target_cls = UNetV3LoRA
             elif mt_lower == "unet_v4":
                 target_cls = UNetV4
             elif mt_lower == "unet_v5":
@@ -488,6 +684,302 @@ class EncoderBlock(nn.Module):
         return x
 
 
+def lora_conv_norm_act(
+    in_channels,
+    out_channels,
+    sz,
+    norm="BATCH",
+    act="GELU",
+    r: int = 4,
+    rank=None,
+    alpha=None,
+) -> nn.Sequential:
+    if rank is not None:
+        r = rank
+    """Create a Conv-Norm-Act sequence whose convolution is LoRA-adapted."""
+    if norm is None or norm == "None":
+        norm_layer = nn.Identity()
+    elif norm.lower() == "batch":
+        norm_layer = nn.BatchNorm2d(out_channels, eps=1e-5, momentum=0.05)
+    elif norm.lower() == "instance":
+        norm_layer = nn.InstanceNorm2d(
+            out_channels, eps=1e-5, track_running_stats=False, affine=True
+        )
+    elif norm.lower() in ("layer", "group"):
+        norm_layer = nn.GroupNorm(1, out_channels)
+    else:
+        raise ValueError(f"Unsupported norm: {norm}")
+
+    if act is None or act == "None":
+        act_layer = nn.Identity()
+    elif act.lower() == "relu":
+        act_layer = nn.ReLU(inplace=True)
+    elif act.lower() == "mish":
+        act_layer = nn.Mish(inplace=True)
+    elif act.lower() in ("silu", "swish"):
+        act_layer = nn.SiLU(inplace=True)
+    elif act.lower() == "gelu":
+        act_layer = nn.GELU()
+    else:
+        raise ValueError(f"Unsupported act: {act}")
+
+    conv = LoRAConv2D(
+        in_channels,
+        out_channels,
+        sz,
+        padding=sz // 2,
+        bias=(norm is None or norm == "None"),
+        r=r,
+        alpha=alpha,
+    )
+    return nn.Sequential(conv, norm_layer, act_layer)
+
+
+class LoRAEncoderBlock(nn.Module):
+    """EncoderBlock topology with LoRA-adapted convolution leaves."""
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        pool=True,
+        norm="BATCH",
+        act="GELU",
+        r: int = 4,
+        rank=None,
+        alpha=None,
+    ):
+        if rank is not None:
+            r = rank
+        super().__init__()
+        self.maxpool = nn.MaxPool2d(2, 2) if pool else nn.Identity()
+        self.conv0 = lora_conv_norm_act(
+            in_channels, out_channels, 1, norm, act, r=r, alpha=alpha
+        )
+        self.conv1 = lora_conv_norm_act(
+            in_channels, out_channels, 3, norm, act, r=r, alpha=alpha
+        )
+        self.conv2 = lora_conv_norm_act(
+            out_channels, out_channels, 3, norm, act, r=r, alpha=alpha
+        )
+        self.conv3 = lora_conv_norm_act(
+            out_channels, out_channels, 3, norm, act, r=r, alpha=alpha
+        )
+        self.conv4 = lora_conv_norm_act(
+            out_channels, out_channels, 3, norm, act, r=r, alpha=alpha
+        )
+
+    def forward(self, x):
+        x = self.maxpool(x)
+        proj = self.conv0(x)
+        x = self.conv1(x)
+        x = proj + self.conv2(x)
+        x = x + self.conv4(self.conv3(x))
+        return x
+
+
+class LoRAEncoder(nn.Module):
+    """Decomposable encoder matching the UNetV3 EncoderBlock stages."""
+
+    def __init__(
+        self,
+        in_channels=3,
+        layers=[256, 128, 64, 32],
+        norm="BATCH",
+        act="GELU",
+        r: int = 4,
+        rank=None,
+        alpha=None,
+    ):
+        if rank is not None:
+            r = rank
+        super().__init__()
+        if not isinstance(layers, (list, tuple)):
+            layers = list(layers)
+        else:
+            layers = list(layers)
+
+        self.in_channels = in_channels
+        self.layers = list(layers)
+        self.norm = norm
+        self.act = act
+        self.rank = r
+        self.alpha = r if alpha is None else alpha
+
+        internal_layers = list(layers)[::-1]
+        if not internal_layers:
+            raise ValueError("LoRAEncoder requires at least one stage")
+
+        self.encoder = nn.ModuleList(
+            [LoRAEncoderBlock(
+                in_channels,
+                internal_layers[0],
+                pool=False,
+                norm=norm,
+                act=act,
+                r=r,
+                alpha=self.alpha,
+            )]
+            + [
+                LoRAEncoderBlock(
+                    internal_layers[i],
+                    internal_layers[i + 1],
+                    pool=True,
+                    norm=norm,
+                    act=act,
+                    r=r,
+                    alpha=self.alpha,
+                )
+                for i in range(len(internal_layers) - 1)
+            ]
+        )
+
+    def forward(self, x):
+        divisor = 2 ** (len(self.encoder) - 1)
+        if not isinstance(x, torch.Tensor):
+            raise ValueError(f"Expected input to be a torch.Tensor, got {type(x)}")
+        if x.ndim != 4:
+            raise ValueError(f"Expected 4D input tensor in NCHW layout, got shape {tuple(x.shape)}")
+        if not torch.is_floating_point(x):
+            raise ValueError(f"Expected floating-point input tensor, got {x.dtype}")
+        if x.shape[1] != self.in_channels:
+            raise ValueError(
+                f"Input channels ({x.shape[1]}) does not match model in_channels ({self.in_channels})"
+            )
+        h, w = x.shape[-2], x.shape[-1]
+        if h % divisor != 0 or w % divisor != 0:
+            raise ValueError(
+                f"Input spatial dimensions ({h}, {w}) must be divisible by {divisor}"
+            )
+
+        skips = []
+        for index, stage in enumerate(self.encoder):
+            x = stage(x)
+            if index < len(self.encoder) - 1:
+                skips.append(x)
+        return x, skips
+
+    def merge_lora(self):
+        for module in self.modules():
+            if isinstance(module, LoRAConv2D):
+                module.merge_weights()
+        return self
+
+    def unmerge_lora(self):
+        for module in self.modules():
+            if isinstance(module, LoRAConv2D):
+                module.unmerge_weights()
+        return self
+
+    def set_lora_trainable(self, lora=True, base=False):
+        for module in self.modules():
+            if isinstance(module, LoRAConv2D):
+                module.weight.requires_grad_(base)
+                if module.bias is not None:
+                    module.bias.requires_grad_(False)
+                module.lora_A.weight.requires_grad_(lora)
+                module.lora_B.weight.requires_grad_(lora)
+            elif isinstance(module, (nn.BatchNorm2d, nn.InstanceNorm2d, nn.GroupNorm)):
+                for parameter in module.parameters():
+                    parameter.requires_grad_(lora)
+        return self
+
+    def freeze_lora_base_weights(self):
+        return self.set_lora_trainable(lora=True, base=False)
+
+    def get_lora_state_dict(self):
+        state = {}
+        for name, tensor in self.state_dict().items():
+            if ".lora_A." in name or ".lora_B." in name or name.endswith(".lora_rank") or name.endswith(".lora_alpha"):
+                state[name] = tensor
+        return state
+
+    def load_pretrained_encoder(self, source_state_dict):
+        state = source_state_dict
+        if hasattr(state, "state_dict"):
+            state = state.state_dict()
+
+        compatible = {}
+        target = self.state_dict()
+        for name, tensor in state.items():
+            candidate = name
+            if candidate.startswith("encoder."):
+                candidate = candidate[len("encoder."):]
+            target_name = "encoder." + candidate
+            if target_name in target:
+                compatible[target_name] = tensor
+
+        copied = 0
+        with torch.no_grad():
+            actual_parameters = dict(self.named_parameters())
+            actual_buffers = dict(self.named_buffers())
+            for name, tensor in compatible.items():
+                if name.endswith(".lora_A.weight") or name.endswith(".lora_B.weight"):
+                    continue
+                target_tensor = target[name]
+                if target_tensor.shape != tensor.shape:
+                    raise ValueError(
+                        f"Incompatible shape for {name}: encoder has {tuple(target_tensor.shape)}, "
+                        f"checkpoint has {tuple(tensor.shape)}"
+                    )
+                actual_tensor = actual_parameters.get(name)
+                if actual_tensor is None:
+                    actual_tensor = actual_buffers.get(name)
+                if actual_tensor is None:
+                    continue
+                actual_tensor.copy_(tensor)
+                copied += 1
+
+        if copied == 0:
+            raise ValueError("No compatible pretrained encoder weights were found")
+        self.set_lora_trainable(lora=True, base=False)
+        return copied
+
+
+def iter_lora_convolutions(model):
+    for module in model.modules():
+        if isinstance(module, LoRAConv2D):
+            yield module
+
+
+def merge_lora(model):
+    for module in iter_lora_convolutions(model):
+        module.merge_weights()
+    return model
+
+
+def unmerge_lora(model):
+    for module in iter_lora_convolutions(model):
+        module.unmerge_weights()
+    return model
+
+
+def freeze_lora_base_weights(model):
+    for module in iter_lora_convolutions(model):
+        module.weight.requires_grad_(False)
+        if module.bias is not None:
+            module.bias.requires_grad_(False)
+        module.lora_A.weight.requires_grad_(True)
+        module.lora_B.weight.requires_grad_(True)
+    return model
+
+
+def apply_lora_to_encoder(base_encoder, rank=4, alpha=None):
+    """Replace Conv2d leaves in an existing encoder with LoRAConv2D."""
+    def replace_in_parent(parent):
+        for name, child in list(parent.named_children()):
+            if isinstance(child, LoRAConv2D):
+                continue
+            if isinstance(child, nn.Conv2d):
+                setattr(parent, name, LoRAConv2D.from_conv(child, rank=rank, alpha=alpha))
+            else:
+                replace_in_parent(child)
+
+    replace_in_parent(base_encoder)
+    freeze_lora_base_weights(base_encoder)
+    return base_encoder
+
+
 class Decoder(nn.Module):
     def __init__(self, layers, out_channels, norm, act, decoder_block=DecoderBlock):
         super().__init__()
@@ -636,6 +1128,135 @@ class UNetV3(InstanSeg_UNet):
             model_type=model_type,
             **kwargs,
         )
+
+
+class UNetV3LoRA(InstanSeg_UNet):
+    """UNetV3 with an exact LoRA-decomposable encoder."""
+
+    def __init__(
+        self,
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[256, 128, 64, 32],
+        norm="BATCH",
+        dropout=0,
+        act="GELU",
+        r: int = 4,
+        rank=None,
+        alpha=None,
+        model_type="unet_v3_lora",
+        **kwargs,
+    ):
+        if rank is not None:
+            r = rank
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            layers=layers,
+            norm=norm,
+            dropout=dropout,
+            act=act,
+            model_type=model_type,
+            **kwargs,
+        )
+        if isinstance(out_channels, int):
+            out_channels = [[out_channels]]
+        if out_channels and isinstance(out_channels[0], int):
+            out_channels = [out_channels]
+
+        self.in_channels = in_channels
+        self.dropout = dropout
+        self.model_type = model_type
+        self.rank = r
+        self.alpha = r if alpha is None else alpha
+        internal_layers = list(layers)[::-1]
+        self.encoder = LoRAEncoder(
+            in_channels=in_channels,
+            layers=layers,
+            norm=norm,
+            act=act,
+            r=r,
+            alpha=self.alpha,
+        )
+        decoder_layers = list(internal_layers)[::-1]
+        decoder_block = getattr(self, "decoder_block", DecoderBlock)
+        self.decoders = nn.ModuleList(
+            [
+                Decoder(
+                    decoder_layers,
+                    channels,
+                    norm,
+                    act,
+                    decoder_block=decoder_block,
+                )
+                for channels in out_channels
+            ]
+        )
+        self.freeze_lora_base_weights()
+
+    def forward(self, x):
+        bottleneck, skips = self.encoder(x)
+        return torch.cat(
+            [decoder(bottleneck, skips) for decoder in self.decoders],
+            dim=1,
+        )
+
+    def merge_lora(self):
+        self.encoder.merge_lora()
+        return self
+
+    def unmerge_lora(self):
+        self.encoder.unmerge_lora()
+        return self
+
+    def set_lora_trainable(self, lora=True, base=False):
+        self.encoder.set_lora_trainable(lora=lora, base=base)
+        for decoder in self.decoders:
+            for parameter in decoder.parameters():
+                parameter.requires_grad_(base)
+        return self
+
+    def freeze_lora_base_weights(self):
+        return self.set_lora_trainable(lora=True, base=False)
+
+    def get_lora_state_dict(self):
+        return self.encoder.get_lora_state_dict()
+
+    def load_pretrained_encoder(self, source_state_dict):
+        return self.encoder.load_pretrained_encoder(source_state_dict)
+
+    def load_unet_v3_state_dict(self, source_state_dict):
+        """Load matching ordinary UNetV3 weights into this LoRA architecture."""
+        if hasattr(source_state_dict, "state_dict"):
+            source_state_dict = source_state_dict.state_dict()
+
+        target_parameters = dict(self.named_parameters())
+        target_buffers = dict(self.named_buffers())
+        copied = 0
+        with torch.no_grad():
+            for name, tensor in source_state_dict.items():
+                if name.startswith("encoder."):
+                    target_name = "encoder.encoder." + name[len("encoder."):]
+                else:
+                    target_name = name
+
+                target_tensor = target_parameters.get(target_name)
+                if target_tensor is None:
+                    target_tensor = target_buffers.get(target_name)
+                if target_tensor is None:
+                    continue
+                if target_tensor.shape != tensor.shape:
+                    raise ValueError(
+                        f"Incompatible shape for {target_name}: LoRA model has "
+                        f"{tuple(target_tensor.shape)}, checkpoint has {tuple(tensor.shape)}"
+                    )
+                target_tensor.copy_(tensor)
+                copied += 1
+
+        if copied == 0:
+            raise ValueError("No compatible UNetV3 weights were found in the checkpoint")
+        self.freeze_lora_base_weights()
+        return copied
 
 
 class UNetV4(InstanSeg_UNet):

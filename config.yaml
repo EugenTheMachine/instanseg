@@ -22,6 +22,10 @@ training:
 
 model:
   model_name: "InstanSeg_UNet"
+  r: 4
+  freeze_lora_encoder: false
+  freeze_decoder: false
+  freeze_mlp: false
   num_classes: 2
   freeze_backbone_epochs: 0
   # First use downloads torchvision's ImageNet weights if they are not cached.

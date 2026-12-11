@@ -1,0 +1,200 @@
+import torch
+from pathlib import Path
+import tempfile
+
+from instanseg.utils.models.InstanSeg_UNet import (
+    LoRAConv2D,
+    LoRAEncoder,
+    UNet,
+    UNetV3LoRA,
+)
+from instanseg.utils.model_loader import build_model_from_dict
+from instanseg.instanseg_model import InstanSegModel
+from instanseg.utils.checkpointing import load_checkpoint
+
+
+def test_lora_conv_initialization_and_merge_1x1():
+    conv = LoRAConv2D(8, 6, kernel_size=1, rank=4, alpha=4)
+    conv.weight.data.normal_()
+    conv.bias.data.normal_()
+
+    base = torch.nn.Conv2d(8, 6, kernel_size=1, bias=True)
+    base.weight.data.copy_(conv.weight)
+    base.bias.data.copy_(conv.bias)
+    x = torch.randn(2, 8, 7, 9)
+
+    before = conv(x)
+    expected = base(x)
+    torch.testing.assert_close(before, expected, rtol=1e-6, atol=1e-6)
+
+    with torch.no_grad():
+        conv.lora_A.weight.normal_(0, 0.1)
+        conv.lora_B.weight.normal_(0, 0.1)
+
+    unmerged = conv(x)
+    conv.merge_weights()
+    merged = conv(x)
+    torch.testing.assert_close(unmerged, merged, rtol=1e-5, atol=1e-5)
+
+    conv.unmerge_weights()
+    torch.testing.assert_close(unmerged, conv(x), rtol=1e-5, atol=1e-5)
+
+
+def test_lora_conv_merge_3x3_stride_padding_dilation():
+    conv = LoRAConv2D(
+        8,
+        12,
+        kernel_size=3,
+        stride=2,
+        padding=2,
+        dilation=2,
+        bias=False,
+        rank=4,
+        alpha=8,
+    )
+    conv.weight.data.normal_()
+    with torch.no_grad():
+        conv.lora_A.weight.normal_(0, 0.1)
+        conv.lora_B.weight.normal_(0, 0.1)
+    x = torch.randn(2, 8, 16, 16)
+
+    unmerged = conv(x)
+    conv.merge_weights()
+    torch.testing.assert_close(unmerged, conv(x), rtol=1e-5, atol=1e-5)
+    conv.unmerge_weights()
+    torch.testing.assert_close(unmerged, conv(x), rtol=1e-5, atol=1e-5)
+
+
+def test_lora_encoder_and_full_factory_shapes():
+    encoder = LoRAEncoder(
+        in_channels=3,
+        layers=[16, 8, 4, 2],
+        norm="BATCH",
+        act="GELU",
+        rank=2,
+    )
+    x = torch.randn(2, 3, 32, 32)
+    bottleneck, skips = encoder(x)
+
+    assert bottleneck.shape == (2, 16, 4, 4)
+    assert [skip.shape for skip in skips] == [
+        (2, 2, 32, 32),
+        (2, 4, 16, 16),
+        (2, 8, 8, 8),
+    ]
+
+    model = UNet(
+        model_type="unet_v3_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        norm="BATCH",
+        act="GELU",
+        r=2,
+    )
+    assert isinstance(model, UNetV3LoRA)
+    model.eval()
+    unmerged_output = model(x)
+    assert unmerged_output.shape == (2, 5, 32, 32)
+
+    model.merge_lora()
+    merged_output = model(x)
+    torch.testing.assert_close(unmerged_output, merged_output, rtol=1e-5, atol=1e-5)
+
+
+def test_config_rank_is_passed_to_lora_model():
+    model = build_model_from_dict(
+        {
+            "model_str": "unet_v3_lora",
+            "dim_in": 3,
+            "dim_coords": 2,
+            "n_sigma": 2,
+            "dim_seeds": 1,
+            "multihead": False,
+            "norm": "BATCH",
+            "dropprob": 0.0,
+            "layers": [16, 8, 4, 2],
+            "r": 2,
+            "lora_alpha": None,
+        }
+    )
+
+    assert isinstance(model, UNetV3LoRA)
+    assert model.rank == 2
+
+
+def test_explicit_decoder_and_mlp_freezing_policy():
+    model = UNet(
+        model_type="unet_v3_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        r=2,
+    )
+    model.pixel_classifier = torch.nn.Linear(8, 1)
+
+    wrapper = object.__new__(InstanSegModel)
+    wrapper.model = model
+    wrapper.config = {
+        "model": {
+            "freeze_lora_encoder": False,
+            "freeze_decoder": True,
+            "freeze_mlp": True,
+        }
+    }
+    wrapper._apply_lora_finetune_policy()
+
+    for name, parameter in model.encoder.named_parameters():
+        if ".lora_A." in name or ".lora_B." in name:
+            assert parameter.requires_grad
+        elif ".conv" in name and (
+            ".0.weight" in name or ".0.bias" in name
+        ):
+            assert not parameter.requires_grad
+
+    for decoder in model.decoders:
+        assert all(not parameter.requires_grad for parameter in decoder.parameters())
+    assert all(not parameter.requires_grad for parameter in model.pixel_classifier.parameters())
+
+
+def test_unet_v3_checkpoint_loads_into_unet_v3_lora():
+    base = UNet(
+        model_type="unet_v3",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+    )
+    lora = UNet(
+        model_type="unet_v3_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        r=2,
+    )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        checkpoint_path = Path(temp_dir) / "best.pt"
+        torch.save(
+            {"model_state_dict": base.state_dict(), "epoch": 120},
+            checkpoint_path,
+        )
+        checkpoint = load_checkpoint(
+            checkpoint_path,
+            lora,
+            device=torch.device("cpu"),
+            strict=False,
+        )
+        lora.load_unet_v3_state_dict(checkpoint["model_state_dict"])
+
+    base_weight = base.encoder[0].conv1[0].weight
+    lora_weight = lora.encoder.encoder[0].conv1[0].weight
+    torch.testing.assert_close(lora_weight, base_weight, rtol=0, atol=0)
+
+    for module in lora.modules():
+        if isinstance(module, LoRAConv2D):
+            torch.testing.assert_close(
+                module.lora_B.weight,
+                torch.zeros_like(module.lora_B.weight),
+                rtol=0,
+                atol=0,
+            )

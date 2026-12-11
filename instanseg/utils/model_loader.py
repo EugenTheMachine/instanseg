@@ -195,12 +195,6 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
                 out_channels=out_channels,
                 norm=build_model_dictionary["norm"],
                 dropout=build_model_dictionary["dropprob"],
-                svd_compression=build_model_dictionary.get("svd_compression", False),
-                svd_rank=build_model_dictionary.get("svd_rank", None),
-                svd_mode=build_model_dictionary.get("svd_mode", "relative_rank"),
-                svd_relative_rank=build_model_dictionary.get("svd_relative_rank", 0.5),
-                svd_target_reduction=build_model_dictionary.get("svd_target_reduction", None),
-                svd_min_parameter_reduction=build_model_dictionary.get("svd_min_parameter_reduction", 0.05),
             )
             
 

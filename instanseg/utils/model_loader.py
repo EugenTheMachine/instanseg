@@ -126,7 +126,7 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
         build_model_dictionary["dropprob"] = 0.0
 
     model_str = build_model_dictionary["model_str"].lower().replace("-", "_")
-    if model_str in ["instanseg_unet", "unet_v3", "unet_v3_lora", "unet_v4", "unet_v5", "improved_unet", "improvedunet", "improved_instanseg_unet", "efficientunetb0", "convnext_unet", "convnext_tiny", "convnext", "mednext_unet", "mednext", "mednext_instanseg", "mednext_instanseg_deep", "instanseg_unet_v2", "mobilenetv2_unet", "mobilenet_unet", "mobilenetv2", "unetv2"]:
+    if model_str in ["instanseg_unet", "instanseg_unet_lora", "instanseg_lora", "unet_v3", "unet_v3_lora", "unet_v4", "unet_v5", "improved_unet", "improvedunet", "improved_instanseg_unet", "efficientunetb0", "convnext_unet", "convnext_tiny", "convnext", "mednext_unet", "mednext", "mednext_instanseg", "mednext_instanseg_deep", "instanseg_unet_v2", "mobilenetv2_unet", "mobilenet_unet", "mobilenetv2", "unetv2"]:
         from instanseg.utils.models.InstanSeg_UNet import UNet
         print(f"Generating {model_str}")
         multihead = build_model_dictionary["multihead"]
@@ -186,6 +186,21 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
                 out_channels=out_channels,
                 norm=build_model_dictionary["norm"],
                 dropout=build_model_dictionary["dropprob"],
+            )
+        elif model_str in ("instanseg_unet_lora", "instanseg_lora"):
+            r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))
+            if isinstance(r, bool) or not isinstance(r, int) or r < 1:
+                raise ValueError(f"LoRA rank must be a positive integer, got {r!r}")
+            model = UNet(
+                model_type="instanseg_unet_lora",
+                in_channels=dim_in,
+                layers=list(build_model_dictionary["layers"]) if "layers" in build_model_dictionary else [256, 128, 64, 32],
+                out_channels=out_channels,
+                norm=build_model_dictionary["norm"],
+                dropout=build_model_dictionary["dropprob"],
+                act=build_model_dictionary.get("act", "ReLu"),
+                r=r,
+                alpha=build_model_dictionary.get("lora_alpha"),
             )
         elif model_str == "unet_v3_lora":
             r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))

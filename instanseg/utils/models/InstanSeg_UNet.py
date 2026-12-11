@@ -265,7 +265,7 @@ class UNet(nn.Module):
 
             if model_type is None or not isinstance(model_type, str):
                 raise ValueError(
-                    "model_type must be specified as 'instanseg_unet', 'unet_v3', 'unet_v3_lora', 'unet_v4', 'unet_v5', 'improved_unet', 'efficientunetb0', or 'convnext_unet'"
+                    "model_type must be specified as 'instanseg_unet', 'instanseg_unet_lora', 'unet_v3', 'unet_v3_lora', 'unet_v4', 'unet_v5', 'improved_unet', 'efficientunetb0', or 'convnext_unet'"
                 )
 
             mt_lower = model_type.lower().replace("-", "_")
@@ -275,6 +275,8 @@ class UNet(nn.Module):
                 target_cls = UNetV3
             elif mt_lower == "unet_v3_lora":
                 target_cls = UNetV3LoRA
+            elif mt_lower in ("instanseg_unet_lora", "instanseg_lora"):
+                target_cls = InstanSeg_UNetLoRA
             elif mt_lower == "unet_v4":
                 target_cls = UNetV4
             elif mt_lower == "unet_v5":
@@ -1255,6 +1257,135 @@ class UNetV3LoRA(InstanSeg_UNet):
 
         if copied == 0:
             raise ValueError("No compatible UNetV3 weights were found in the checkpoint")
+        self.freeze_lora_base_weights()
+        return copied
+
+
+class InstanSeg_UNetLoRA(InstanSeg_UNet):
+    """Original InstanSeg U-Net with a LoRA-decomposable encoder."""
+
+    def __init__(
+        self,
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[256, 128, 64, 32],
+        norm="BATCH",
+        dropout=0,
+        act="ReLu",
+        r: int = 4,
+        rank=None,
+        alpha=None,
+        model_type="instanseg_unet_lora",
+        **kwargs,
+    ):
+        if rank is not None:
+            r = rank
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            layers=layers,
+            norm=norm,
+            dropout=dropout,
+            act=act,
+            model_type=model_type,
+            **kwargs,
+        )
+        if isinstance(out_channels, int):
+            out_channels = [[out_channels]]
+        if out_channels and isinstance(out_channels[0], int):
+            out_channels = [out_channels]
+
+        self.in_channels = in_channels
+        self.dropout = dropout
+        self.model_type = model_type
+        self.rank = r
+        self.alpha = r if alpha is None else alpha
+        internal_layers = list(layers)[::-1]
+        self.encoder = LoRAEncoder(
+            in_channels=in_channels,
+            layers=layers,
+            norm=norm,
+            act=act,
+            r=r,
+            alpha=self.alpha,
+        )
+        decoder_layers = list(internal_layers)[::-1]
+        decoder_block = getattr(self, "decoder_block", DecoderBlock)
+        self.decoders = nn.ModuleList(
+            [
+                Decoder(
+                    decoder_layers,
+                    channels,
+                    norm,
+                    act,
+                    decoder_block=decoder_block,
+                )
+                for channels in out_channels
+            ]
+        )
+        self.freeze_lora_base_weights()
+
+    def forward(self, x):
+        bottleneck, skips = self.encoder(x)
+        return torch.cat(
+            [decoder(bottleneck, skips) for decoder in self.decoders],
+            dim=1,
+        )
+
+    def merge_lora(self):
+        self.encoder.merge_lora()
+        return self
+
+    def unmerge_lora(self):
+        self.encoder.unmerge_lora()
+        return self
+
+    def set_lora_trainable(self, lora=True, base=False):
+        self.encoder.set_lora_trainable(lora=lora, base=base)
+        for decoder in self.decoders:
+            for parameter in decoder.parameters():
+                parameter.requires_grad_(base)
+        return self
+
+    def freeze_lora_base_weights(self):
+        return self.set_lora_trainable(lora=True, base=False)
+
+    def get_lora_state_dict(self):
+        return self.encoder.get_lora_state_dict()
+
+    def load_pretrained_encoder(self, source_state_dict):
+        return self.encoder.load_pretrained_encoder(source_state_dict)
+
+    def load_unet_v3_state_dict(self, source_state_dict):
+        """Load matching ordinary InstanSeg U-Net weights into this LoRA model."""
+        if hasattr(source_state_dict, "state_dict"):
+            source_state_dict = source_state_dict.state_dict()
+
+        target_parameters = dict(self.named_parameters())
+        target_buffers = dict(self.named_buffers())
+        copied = 0
+        with torch.no_grad():
+            for name, tensor in source_state_dict.items():
+                if name.startswith("encoder."):
+                    target_name = "encoder.encoder." + name[len("encoder."):]
+                else:
+                    target_name = name
+
+                target_tensor = target_parameters.get(target_name)
+                if target_tensor is None:
+                    target_tensor = target_buffers.get(target_name)
+                if target_tensor is None:
+                    continue
+                if target_tensor.shape != tensor.shape:
+                    raise ValueError(
+                        f"Incompatible shape for {target_name}: LoRA model has "
+                        f"{tuple(target_tensor.shape)}, checkpoint has {tuple(tensor.shape)}"
+                    )
+                target_tensor.copy_(tensor)
+                copied += 1
+
+        if copied == 0:
+            raise ValueError("No compatible ordinary InstanSeg U-Net weights were found")
         self.freeze_lora_base_weights()
         return copied
 

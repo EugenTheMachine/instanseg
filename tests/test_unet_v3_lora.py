@@ -7,6 +7,7 @@ from instanseg.utils.models.InstanSeg_UNet import (
     LoRAEncoder,
     UNet,
     UNetV3LoRA,
+    InstanSeg_UNetLoRA,
 )
 from instanseg.utils.model_loader import build_model_from_dict
 from instanseg.instanseg_model import InstanSegModel
@@ -198,3 +199,30 @@ def test_unet_v3_checkpoint_loads_into_unet_v3_lora():
                 rtol=0,
                 atol=0,
             )
+
+
+def test_instanseg_lora_factory_and_standard_checkpoint_loading():
+    base = UNet(
+        model_type="instanseg_unet",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        norm="BATCH",
+        act="ReLu",
+    )
+    lora = UNet(
+        model_type="instanseg_unet_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        norm="BATCH",
+        act="ReLu",
+        r=2,
+    )
+
+    assert isinstance(lora, InstanSeg_UNetLoRA)
+    lora.load_unet_v3_state_dict(base.state_dict())
+
+    base_weight = base.encoder[0].conv1[0].weight
+    lora_weight = lora.encoder.encoder[0].conv1[0].weight
+    torch.testing.assert_close(lora_weight, base_weight, rtol=0, atol=0)

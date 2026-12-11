@@ -1237,10 +1237,28 @@ class UNetV3LoRA(InstanSeg_UNet):
         copied = 0
         with torch.no_grad():
             for name, tensor in source_state_dict.items():
+                candidates = [name]
                 if name.startswith("encoder."):
-                    target_name = "encoder.encoder." + name[len("encoder."):]
-                else:
-                    target_name = name
+                    candidates.append("encoder.encoder." + name[len("encoder."):])
+                for wrapper in ("model.", "unet.", "instanseg.", "module."):
+                    if name.startswith(wrapper):
+                        stripped = name[len(wrapper):]
+                        candidates.append(stripped)
+                        if stripped.startswith("encoder."):
+                            candidates.append(
+                                "encoder.encoder." + stripped[len("encoder."):]
+                            )
+
+                target_name = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate in target_parameters or candidate in target_buffers
+                    ),
+                    None,
+                )
+                if target_name is None:
+                    continue
 
                 target_tensor = target_parameters.get(target_name)
                 if target_tensor is None:
@@ -1259,6 +1277,10 @@ class UNetV3LoRA(InstanSeg_UNet):
             raise ValueError("No compatible UNetV3 weights were found in the checkpoint")
         self.freeze_lora_base_weights()
         return copied
+
+
+    def load_pretrained_unet_state_dict(self, source_state_dict):
+        return self.load_unet_v3_state_dict(source_state_dict)
 
 
 class InstanSeg_UNetLoRA(InstanSeg_UNet):
@@ -1366,10 +1388,28 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
         copied = 0
         with torch.no_grad():
             for name, tensor in source_state_dict.items():
+                candidates = [name]
                 if name.startswith("encoder."):
-                    target_name = "encoder.encoder." + name[len("encoder."):]
-                else:
-                    target_name = name
+                    candidates.append("encoder.encoder." + name[len("encoder."):])
+                for wrapper in ("model.", "unet.", "instanseg.", "module."):
+                    if name.startswith(wrapper):
+                        stripped = name[len(wrapper):]
+                        candidates.append(stripped)
+                        if stripped.startswith("encoder."):
+                            candidates.append(
+                                "encoder.encoder." + stripped[len("encoder."):]
+                            )
+
+                target_name = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate in target_parameters or candidate in target_buffers
+                    ),
+                    None,
+                )
+                if target_name is None:
+                    continue
 
                 target_tensor = target_parameters.get(target_name)
                 if target_tensor is None:
@@ -1388,6 +1428,10 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
             raise ValueError("No compatible ordinary InstanSeg U-Net weights were found")
         self.freeze_lora_base_weights()
         return copied
+
+
+    def load_pretrained_unet_state_dict(self, source_state_dict):
+        return self.load_unet_v3_state_dict(source_state_dict)
 
 
 class UNetV4(InstanSeg_UNet):

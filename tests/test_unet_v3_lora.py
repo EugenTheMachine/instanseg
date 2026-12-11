@@ -191,6 +191,32 @@ def test_unet_v3_checkpoint_loads_into_unet_v3_lora():
     lora_weight = lora.encoder.encoder[0].conv1[0].weight
     torch.testing.assert_close(lora_weight, base_weight, rtol=0, atol=0)
 
+
+def test_instanseg_lora_accepts_prefixed_torchscript_state_dict():
+    base = UNet(
+        model_type="instanseg_unet",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+    )
+    lora = UNet(
+        model_type="instanseg_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[16, 8, 4, 2],
+        r=2,
+    )
+
+    prefixed_state_dict = {
+        "model." + name: tensor
+        for name, tensor in base.state_dict().items()
+    }
+    lora.load_pretrained_unet_state_dict(prefixed_state_dict)
+
+    base_weight = base.encoder[0].conv1[0].weight
+    lora_weight = lora.encoder.encoder[0].conv1[0].weight
+    torch.testing.assert_close(lora_weight, base_weight, rtol=0, atol=0)
+
     for module in lora.modules():
         if isinstance(module, LoRAConv2D):
             torch.testing.assert_close(

@@ -298,7 +298,9 @@ class InstanSegModel:
             if isinstance(checkpoint, dict) and "state_dict" in checkpoint
             else checkpoint
         )
-        if hasattr(self.model, "load_unet_v3_state_dict"):
+        if hasattr(self.model, "load_pretrained_unet_state_dict"):
+            self.model.load_pretrained_unet_state_dict(source_state_dict)
+        elif hasattr(self.model, "load_unet_v3_state_dict"):
             self.model.load_unet_v3_state_dict(source_state_dict)
         self.model.to(self.device)
 

@@ -189,8 +189,8 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
             )
         elif model_str in ("instanseg_unet_lora", "instanseg_lora"):
             r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))
-            if isinstance(r, bool) or not isinstance(r, int) or r < 1:
-                raise ValueError(f"LoRA rank must be a positive integer, got {r!r}")
+            if isinstance(r, bool) or not isinstance(r, (int, float)) or r <= 0:
+                raise ValueError(f"LoRA rank must be a positive number, got {r!r}")
             model = UNet(
                 model_type="instanseg_unet_lora",
                 in_channels=dim_in,
@@ -204,10 +204,10 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
             )
         elif model_str == "unet_v3_lora":
             r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))
-            if isinstance(r, bool) or not isinstance(r, int):
-                raise ValueError(f"LoRA rank must be a positive integer, got {r!r}")
-            if r < 1:
-                raise ValueError(f"LoRA rank must be a positive integer, got {r}")
+            if isinstance(r, bool) or not isinstance(r, (int, float)):
+                raise ValueError(f"LoRA rank must be a positive number, got {r!r}")
+            if r <= 0:
+                raise ValueError(f"LoRA rank must be a positive number, got {r}")
             model = UNet(
                 model_type=model_str,
                 in_channels=dim_in,

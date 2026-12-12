@@ -8,6 +8,34 @@ from typing import Optional, Union, List, Tuple
 import torchvision.models as models
 
 
+def resolve_lora_rank(
+    in_channels: int,
+    out_channels: int,
+    kernel_size,
+    r,
+) -> int | None:
+    """Resolve an integer or fractional LoRA rank for one convolution."""
+    if isinstance(r, bool) or not isinstance(r, (int, float)):
+        return None
+
+    if isinstance(r, int):
+        rank = r
+    else:
+        if not math.isfinite(r) or r <= 0:
+            return None
+        rank = int(max(in_channels, out_channels) * r)
+
+    kernel_size = (
+        (kernel_size, kernel_size)
+        if isinstance(kernel_size, int)
+        else tuple(kernel_size)
+    )
+    max_rank = min(out_channels, in_channels * kernel_size[0] * kernel_size[1])
+    if rank < 1 or rank > max_rank:
+        return None
+    return rank
+
+
 # =====================================================================
 # 1. BASE HELPER FUNCTIONS & PARENT BASE CLASS
 # =====================================================================
@@ -85,11 +113,14 @@ class LoRAConv2D(nn.Conv2d):
         if groups != 1:
             raise ValueError("LoRAConv2D currently supports only groups == 1")
 
-        max_rank = min(in_channels, out_channels)
-        if isinstance(r, bool) or not isinstance(r, int) or r < 1 or r > max_rank:
+        resolved_rank = resolve_lora_rank(in_channels, out_channels, kernel_size, r)
+        if resolved_rank is None:
+            kernel_elements = in_channels * kernel_size[0] * kernel_size[1]
+            max_rank = min(out_channels, kernel_elements)
             raise ValueError(
                 f"LoRA rank must be in [1, {max_rank}], got rank={r}"
             )
+        r = resolved_rank
 
         super().__init__(
             in_channels,
@@ -699,6 +730,17 @@ def lora_conv_norm_act(
     if rank is not None:
         r = rank
     """Create a Conv-Norm-Act sequence whose convolution is LoRA-adapted."""
+    resolved_rank = resolve_lora_rank(in_channels, out_channels, sz, r)
+    if resolved_rank is None:
+        return conv_norm_act(
+            in_channels,
+            out_channels,
+            sz,
+            norm=norm,
+            act=act,
+        )
+    r = resolved_rank
+
     if norm is None or norm == "None":
         norm_layer = nn.Identity()
     elif norm.lower() == "batch":
@@ -874,13 +916,19 @@ class LoRAEncoder(nn.Module):
         return self
 
     def set_lora_trainable(self, lora=True, base=False):
-        for module in self.modules():
+        for name, module in self.named_modules():
             if isinstance(module, LoRAConv2D):
                 module.weight.requires_grad_(base)
                 if module.bias is not None:
                     module.bias.requires_grad_(False)
                 module.lora_A.weight.requires_grad_(lora)
                 module.lora_B.weight.requires_grad_(lora)
+            elif isinstance(module, nn.Conv2d):
+                if ".lora_A" in name or ".lora_B" in name:
+                    continue
+                module.weight.requires_grad_(base)
+                if module.bias is not None:
+                    module.bias.requires_grad_(base)
             elif isinstance(module, (nn.BatchNorm2d, nn.InstanceNorm2d, nn.GroupNorm)):
                 for parameter in module.parameters():
                     parameter.requires_grad_(lora)

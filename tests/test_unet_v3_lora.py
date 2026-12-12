@@ -6,6 +6,8 @@ import tempfile
 from instanseg.utils.models.InstanSeg_UNet import (
     LoRAConv2D,
     LoRAEncoder,
+    lora_conv_norm_act,
+    resolve_lora_rank,
     UNet,
     UNetV3LoRA,
     InstanSeg_UNetLoRA,
@@ -40,6 +42,71 @@ def test_lora_conv_initialization_and_merge_1x1():
 
     conv.unmerge_weights()
     torch.testing.assert_close(unmerged, conv(x), rtol=1e-5, atol=1e-5)
+
+
+def test_lora_conv_norm_act_skips_invalid_rank():
+    block = lora_conv_norm_act(
+        3,
+        32,
+        1,
+        norm="BATCH",
+        act="GELU",
+        r=4,
+        alpha=4,
+    )
+
+    assert isinstance(block[0], torch.nn.Conv2d)
+    assert not isinstance(block[0], LoRAConv2D)
+    assert block[0].in_channels == 3
+    assert block[0].out_channels == 32
+
+
+def test_fractional_rank_is_resolved_per_layer():
+    assert resolve_lora_rank(3, 32, 3, 1 / 16) == 2
+    assert resolve_lora_rank(32, 16, 3, 1 / 16) == 2
+    assert resolve_lora_rank(3, 32, 1, 1 / 16) == 2
+    assert resolve_lora_rank(3, 32, 3, 1 / 2) == 16
+    assert resolve_lora_rank(3, 32, 3, 0) is None
+    assert resolve_lora_rank(3, 32, 3, 1.0) is None
+
+
+def test_fractional_rank_creates_dynamic_lora_layer():
+    block = lora_conv_norm_act(
+        3,
+        32,
+        3,
+        norm="BATCH",
+        act="GELU",
+        r=1 / 16,
+        alpha=None,
+    )
+
+    conv = block[0]
+    assert isinstance(conv, LoRAConv2D)
+    assert conv.rank == 2
+    assert conv.alpha == 2.0
+
+
+def test_skipped_lora_layers_freeze_base_weights():
+    model = UNet(
+        model_type="instanseg_unet_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[32, 16, 8, 4],
+        norm="BATCH",
+        act="GELU",
+        r=4,
+    )
+
+    for name, module in model.encoder.named_modules():
+        if isinstance(module, LoRAConv2D):
+            assert not module.weight.requires_grad
+            assert module.lora_A.weight.requires_grad
+            assert module.lora_B.weight.requires_grad
+        elif isinstance(module, torch.nn.Conv2d):
+            if ".lora_A" in name or ".lora_B" in name:
+                continue
+            assert not module.weight.requires_grad
 
 
 def test_lora_conv_merge_3x3_stride_padding_dilation():
@@ -155,6 +222,44 @@ def test_explicit_decoder_and_mlp_freezing_policy():
     for decoder in model.decoders:
         assert all(not parameter.requires_grad for parameter in decoder.parameters())
     assert all(not parameter.requires_grad for parameter in model.pixel_classifier.parameters())
+
+
+def test_freeze_encoder_true_freezes_mixed_conv_layers():
+    model = UNet(
+        model_type="instanseg_unet_lora",
+        in_channels=3,
+        out_channels=[[2, 2, 1]],
+        layers=[32, 16, 8, 4],
+        norm="BATCH",
+        act="GELU",
+        r=4,
+    )
+
+    wrapper = object.__new__(InstanSegModel)
+    wrapper.model = model
+    wrapper.config = {
+        "model": {
+            "freeze_encoder": True,
+            "freeze_decoder": False,
+            "freeze_mlp": False,
+        }
+    }
+    wrapper._apply_lora_finetune_policy()
+
+    for name, parameter in model.encoder.named_parameters():
+        if ".lora_A." in name or ".lora_B." in name:
+            assert parameter.requires_grad, name
+        else:
+            assert not parameter.requires_grad, name
+
+    ordinary_conv_found = False
+    for name, module in model.encoder.named_modules():
+        if isinstance(module, torch.nn.Conv2d) and not isinstance(module, LoRAConv2D):
+            if ".lora_A" in name or ".lora_B" in name:
+                continue
+            ordinary_conv_found = True
+            assert all(not parameter.requires_grad for parameter in module.parameters())
+    assert ordinary_conv_found
 
 
 @pytest.mark.parametrize(

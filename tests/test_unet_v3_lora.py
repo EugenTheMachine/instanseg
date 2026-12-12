@@ -424,3 +424,35 @@ def test_instanseg_lora_factory_and_standard_checkpoint_loading():
     base_weight = base.encoder[0].conv1[0].weight
     lora_weight = lora.encoder.encoder[0].conv1[0].weight
     torch.testing.assert_close(lora_weight, base_weight, rtol=0, atol=0)
+
+
+def test_instanseg_factories_share_shallow_to_deep_layer_order():
+    shared_config = {
+        "dim_in": 3,
+        "dim_coords": 2,
+        "n_sigma": 2,
+        "dim_seeds": 1,
+        "multihead": False,
+        "layers": [16, 32, 64, 128],
+        "norm": "BATCH",
+        "dropprob": 0.0,
+    }
+    ordinary = build_model_from_dict(
+        {**shared_config, "model_str": "instanseg_unet"}
+    )
+    lora = build_model_from_dict(
+        {**shared_config, "model_str": "instanseg_lora", "r": 2}
+    )
+
+    ordinary_first_conv = ordinary.encoder[0].conv0[0].weight
+    lora_first_conv = lora.encoder.encoder[0].conv0[0].weight
+    assert ordinary_first_conv.shape == lora_first_conv.shape == (16, 3, 1, 1)
+
+    copied = lora.load_pretrained_unet_state_dict(ordinary.state_dict())
+    assert copied > 0
+    torch.testing.assert_close(
+        lora.encoder.encoder[0].conv0[0].weight,
+        ordinary_first_conv,
+        rtol=0,
+        atol=0,
+    )

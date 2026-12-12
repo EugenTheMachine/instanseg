@@ -187,14 +187,31 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
                 norm=build_model_dictionary["norm"],
                 dropout=build_model_dictionary["dropprob"],
             )
+        elif model_str == "instanseg_unet":
+            # Public configuration is shallow-to-deep, as for instanseg_lora.
+            # The shared architecture constructor takes deep-to-shallow.
+            layers = list(build_model_dictionary.get("layers", [32, 64, 128, 256]))[::-1]
+            model = UNet(
+                model_type=model_str,
+                in_channels=dim_in,
+                layers=layers,
+                out_channels=out_channels,
+                norm=build_model_dictionary["norm"],
+                dropout=build_model_dictionary["dropprob"],
+            )
         elif model_str in ("instanseg_unet_lora", "instanseg_lora"):
             r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))
             if isinstance(r, bool) or not isinstance(r, (int, float)) or r <= 0:
                 raise ValueError(f"LoRA rank must be a positive number, got {r!r}")
+            # Model configuration uses shallow-to-deep channels (for example,
+            # [32, 64, 128, 256]), matching instanseg_unet. The architecture
+            # constructors take the reverse order internally, so normalize it
+            # here just as the ordinary U-Net branch does.
+            layers = list(build_model_dictionary.get("layers", [32, 64, 128, 256]))[::-1]
             model = UNet(
                 model_type="instanseg_unet_lora",
                 in_channels=dim_in,
-                layers=list(build_model_dictionary["layers"]) if "layers" in build_model_dictionary else [256, 128, 64, 32],
+                layers=layers,
                 out_channels=out_channels,
                 norm=build_model_dictionary["norm"],
                 dropout=build_model_dictionary["dropprob"],

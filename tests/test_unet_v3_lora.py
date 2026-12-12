@@ -1,4 +1,5 @@
 import torch
+import pytest
 from pathlib import Path
 import tempfile
 
@@ -138,7 +139,7 @@ def test_explicit_decoder_and_mlp_freezing_policy():
     wrapper.model = model
     wrapper.config = {
         "model": {
-            "freeze_lora_encoder": False,
+            "freeze_encoder": True,
             "freeze_decoder": True,
             "freeze_mlp": True,
         }
@@ -148,14 +149,68 @@ def test_explicit_decoder_and_mlp_freezing_policy():
     for name, parameter in model.encoder.named_parameters():
         if ".lora_A." in name or ".lora_B." in name:
             assert parameter.requires_grad
-        elif ".conv" in name and (
-            ".0.weight" in name or ".0.bias" in name
-        ):
+        else:
             assert not parameter.requires_grad
 
     for decoder in model.decoders:
         assert all(not parameter.requires_grad for parameter in decoder.parameters())
     assert all(not parameter.requires_grad for parameter in model.pixel_classifier.parameters())
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        "instanseg_unet",
+        "instanseg_unet_lora",
+        "unet_v3",
+        "unet_v3_lora",
+    ],
+)
+def test_freeze_policy_applies_to_standard_and_lora_unets(model_type):
+    kwargs = {
+        "model_type": model_type,
+        "in_channels": 3,
+        "out_channels": [[2, 2, 1]],
+        "layers": [16, 8, 4, 2],
+    }
+    if "lora" in model_type:
+        kwargs["r"] = 2
+
+    model = UNet(**kwargs)
+    model.pixel_classifier = torch.nn.Linear(8, 1)
+
+    wrapper = object.__new__(InstanSegModel)
+    wrapper.model = model
+    wrapper.config = {
+        "model": {
+            "freeze_encoder": True,
+            "freeze_decoder": True,
+            "freeze_mlp": True,
+        }
+    }
+    wrapper._apply_lora_finetune_policy()
+
+    if "lora" in model_type:
+        for name, parameter in model.encoder.named_parameters():
+            if ".lora_A." in name or ".lora_B." in name:
+                assert parameter.requires_grad
+            else:
+                assert not parameter.requires_grad
+    else:
+        assert all(
+            not parameter.requires_grad
+            for parameter in model.encoder.parameters()
+        )
+
+    assert all(
+        not parameter.requires_grad
+        for decoder in model.decoders
+        for parameter in decoder.parameters()
+    )
+    assert all(
+        not parameter.requires_grad
+        for parameter in model.pixel_classifier.parameters()
+    )
 
 
 def test_unet_v3_checkpoint_loads_into_unet_v3_lora():

@@ -12,6 +12,7 @@ training:
   epochs: 10
   patience: 5
   batch_size: 4
+  pre_eval: false
   val_ratio: 0.2
   test_ratio: 0.2
   val_interval: 1
@@ -23,7 +24,7 @@ training:
 model:
   model_name: "InstanSeg_UNet"
   r: 4
-  freeze_lora_encoder: false
+  freeze_encoder: false
   freeze_decoder: false
   freeze_mlp: false
   num_classes: 2

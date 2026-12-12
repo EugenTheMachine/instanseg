@@ -46,6 +46,7 @@ def test_train_eval_wrapper():
             data_dir=str(data_dir),
             experiment_name=experiment_name,
             train_data_ratio=1.0,
+            pre_eval=True,
             learning_rate=0.002,
         )
 
@@ -60,6 +61,7 @@ def test_train_eval_wrapper():
 
         assert saved_config["preprocessing"]["imgsz"] == 128, "Overridden imgsz 128 was not saved"
         assert saved_config["optimizer"]["learning_rate"] == 0.002, "Overridden learning_rate 0.002 was not saved"
+        assert saved_config["training"]["pre_eval"] is True, "Overridden pre_eval True was not saved"
 
         # Evaluate model
         eval_metrics = model.eval(subset="test", data_dir=str(data_dir))

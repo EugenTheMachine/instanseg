@@ -51,6 +51,7 @@ def _load_default_config() -> Dict[str, Any]:
             "epochs": 10,
             "patience": 5,
             "batch_size": 4,
+            "pre_eval": False,
             "val_ratio": 0.2,
             "test_ratio": 0.2,
             "val_interval": 1,
@@ -62,7 +63,7 @@ def _load_default_config() -> Dict[str, Any]:
         "model": {
             "model_name": "InstanSeg_UNet",
             "r": 4,
-            "freeze_lora_encoder": False,
+            "freeze_encoder": False,
             "freeze_decoder": False,
             "freeze_mlp": False,
             "num_classes": 2,
@@ -164,6 +165,7 @@ class InstanSegModel:
             "epochs": ("training", "epochs"),
             "patience": ("training", "patience"),
             "batch_size": ("training", "batch_size"),
+            "pre_eval": ("training", "pre_eval"),
             "val_ratio": ("training", "val_ratio"),
             "test_ratio": ("training", "test_ratio"),
             "val_interval": ("training", "val_interval"),
@@ -174,7 +176,8 @@ class InstanSegModel:
             "max_seeds": ("training", "max_seeds"),
             "model_name": ("model", "model_name"),
             "r": ("model", "r"),
-            "freeze_lora_encoder": ("model", "freeze_lora_encoder"),
+            "freeze_encoder": ("model", "freeze_encoder"),
+            "freeze_lora_encoder": ("model", "freeze_encoder"),
             "freeze_decoder": ("model", "freeze_decoder"),
             "freeze_mlp": ("model", "freeze_mlp"),
             "num_classes": ("model", "num_classes"),
@@ -209,30 +212,27 @@ class InstanSegModel:
                 self.config["model"][k] = v
 
     def _apply_lora_finetune_policy(self) -> None:
-        """Apply LoRA adapter and explicit decoder/MLP freezing policies."""
+        """Apply encoder, decoder, and MLP freezing policies."""
         if self.model is None:
             return
 
-        freeze_lora_encoder = bool(
-            self.config["model"].get("freeze_lora_encoder", False)
+        model_config = self.config["model"]
+        freeze_encoder = bool(
+            model_config.get(
+                "freeze_encoder",
+                model_config.get("freeze_lora_encoder", False),
+            )
         )
         freeze_decoder = bool(self.config["model"].get("freeze_decoder", False))
         freeze_mlp = bool(self.config["model"].get("freeze_mlp", False))
 
-        if not (freeze_lora_encoder or freeze_decoder or freeze_mlp):
-            return
-
-        if freeze_lora_encoder:
-            for parameter in self.model.parameters():
-                parameter.requires_grad_(False)
-
         encoder = getattr(self.model, "encoder", None)
-        if encoder is not None and hasattr(encoder, "set_lora_trainable"):
-            encoder.set_lora_trainable(lora=True, base=False)
-        elif encoder is not None:
+        if encoder is not None:
             for name, parameter in encoder.named_parameters():
                 if ".lora_A." in name or ".lora_B." in name:
                     parameter.requires_grad_(True)
+                elif freeze_encoder:
+                    parameter.requires_grad_(False)
 
         if freeze_decoder:
             decoders = getattr(self.model, "decoders", None)
@@ -244,6 +244,28 @@ class InstanSegModel:
         if freeze_mlp and pixel_classifier is not None:
             for parameter in pixel_classifier.parameters():
                 parameter.requires_grad_(False)
+
+    def _log_model_parameter_counts(self, logger) -> None:
+        """Log frozen, learnable, and total parameter counts for the model."""
+        if self.model is None:
+            return
+
+        learnable_params = sum(
+            parameter.numel()
+            for parameter in self.model.parameters()
+            if parameter.requires_grad
+        )
+        total_params = sum(
+            parameter.numel()
+            for parameter in self.model.parameters()
+        )
+        frozen_params = total_params - learnable_params
+        logger.info(
+            "Model parameter counts - "
+            f"Frozen parameters: {frozen_params:,} | "
+            f"Learnable parameters: {learnable_params:,} | "
+            f"Total parameters: {total_params:,}"
+        )
 
     def _validate_config(self):
         """Validates configuration parameters."""
@@ -262,6 +284,10 @@ class InstanSegModel:
         tr = float(self.config["training"]["test_ratio"])
         if not (0.0 <= tr <= 1.0):
             raise ValueError(f"test_ratio must be between 0.0 and 1.0, got {tr}")
+
+        pre_eval = self.config["training"].get("pre_eval", False)
+        if not isinstance(pre_eval, bool):
+            raise ValueError("pre_eval must be a boolean.")
 
         image_modality = self.config["preprocessing"].get("image_modality", "auto")
         if image_modality not in {"auto", "brightfield", "phase-contrast"}:
@@ -506,6 +532,19 @@ class InstanSegModel:
         patience_limit = int(self.config["training"]["patience"])
         val_interval = int(self.config["training"]["val_interval"])
         warmup_epochs = int(self.config["training"].get("warmup_epochs", 2))
+
+        self._log_model_parameter_counts(logger)
+
+        if bool(self.config["training"].get("pre_eval", False)):
+            pre_eval_metrics = self.eval(subset="test")
+            logger.info(
+                "Pre-training TEST RESULTS - "
+                f"Loss: {pre_eval_metrics['loss']:.4f} | "
+                f"Precision: {pre_eval_metrics['precision']:.4f} | "
+                f"Recall: {pre_eval_metrics['recall']:.4f} | "
+                f"Accuracy: {pre_eval_metrics['accuracy']:.4f} | "
+                f"F1: {pre_eval_metrics['f1']:.4f}"
+            )
 
         for epoch in range(start_epoch, total_epochs + 1):
             if warmup_epochs > 0 and epoch <= warmup_epochs:

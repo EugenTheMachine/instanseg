@@ -177,6 +177,7 @@ class InstanSegModel:
             "max_seeds": ("training", "max_seeds"),
             "model_name": ("model", "model_name"),
             "r": ("model", "r"),
+            "decoder_lora": ("model", "decoder_lora"),
             "freeze_encoder": ("model", "freeze_encoder"),
             "freeze_lora_encoder": ("model", "freeze_encoder"),
             "freeze_decoder": ("model", "freeze_decoder"),
@@ -239,8 +240,11 @@ class InstanSegModel:
         if freeze_decoder:
             decoders = getattr(self.model, "decoders", None)
             if decoders is not None:
-                for parameter in decoders.parameters():
-                    parameter.requires_grad_(False)
+                for name, parameter in decoders.named_parameters():
+                    if ".lora_A." in name or ".lora_B." in name:
+                        parameter.requires_grad_(True)
+                    else:
+                        parameter.requires_grad_(False)
 
         pixel_classifier = getattr(self.model, "pixel_classifier", None)
         if freeze_mlp and pixel_classifier is not None:

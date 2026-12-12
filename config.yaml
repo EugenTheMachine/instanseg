@@ -24,6 +24,7 @@ training:
 model:
   model_name: "InstanSeg_UNet"
   r: 4
+  decoder_lora: false
   freeze_encoder: false
   freeze_decoder: false
   freeze_mlp: false

@@ -1021,13 +1021,35 @@ def apply_lora_to_encoder(base_encoder, rank=4, alpha=None):
             if isinstance(child, LoRAConv2D):
                 continue
             if isinstance(child, nn.Conv2d):
-                setattr(parent, name, LoRAConv2D.from_conv(child, rank=rank, alpha=alpha))
+                try:
+                    setattr(parent, name, LoRAConv2D.from_conv(child, rank=rank, alpha=alpha))
+                except ValueError:
+                    continue
             else:
                 replace_in_parent(child)
 
     replace_in_parent(base_encoder)
     freeze_lora_base_weights(base_encoder)
     return base_encoder
+
+
+def apply_lora_to_decoder(base_decoder, rank=4, alpha=None):
+    """Replace Conv2d leaves in an existing decoder with LoRAConv2D."""
+    def replace_in_parent(parent):
+        for name, child in list(parent.named_children()):
+            if isinstance(child, LoRAConv2D):
+                continue
+            if isinstance(child, nn.Conv2d):
+                try:
+                    setattr(parent, name, LoRAConv2D.from_conv(child, rank=rank, alpha=alpha))
+                except ValueError:
+                    continue
+            else:
+                replace_in_parent(child)
+
+    replace_in_parent(base_decoder)
+    freeze_lora_base_weights(base_decoder)
+    return base_decoder
 
 
 class Decoder(nn.Module):
@@ -1334,7 +1356,7 @@ class UNetV3LoRA(InstanSeg_UNet):
 
 
 class InstanSeg_UNetLoRA(InstanSeg_UNet):
-    """Original InstanSeg U-Net with a LoRA-decomposable encoder."""
+    """Original InstanSeg U-Net with LoRA-decomposable encoder and optional decoder."""
 
     def __init__(
         self,
@@ -1347,6 +1369,7 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
         r: int = 4,
         rank=None,
         alpha=None,
+        decoder_lora: bool = False,
         model_type="instanseg_unet_lora",
         **kwargs,
     ):
@@ -1372,6 +1395,7 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
         self.model_type = model_type
         self.rank = r
         self.alpha = r if alpha is None else alpha
+        self.decoder_lora = bool(decoder_lora)
         internal_layers = list(layers)[::-1]
         self.encoder = LoRAEncoder(
             in_channels=in_channels,
@@ -1395,6 +1419,9 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
                 for channels in out_channels
             ]
         )
+        if self.decoder_lora:
+            for decoder in self.decoders:
+                apply_lora_to_decoder(decoder, rank=r, alpha=self.alpha)
         self.freeze_lora_base_weights()
 
     def forward(self, x):
@@ -1406,24 +1433,49 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
 
     def merge_lora(self):
         self.encoder.merge_lora()
+        merge_lora(self.decoders)
         return self
 
     def unmerge_lora(self):
         self.encoder.unmerge_lora()
+        unmerge_lora(self.decoders)
         return self
 
     def set_lora_trainable(self, lora=True, base=False):
         self.encoder.set_lora_trainable(lora=lora, base=base)
         for decoder in self.decoders:
-            for parameter in decoder.parameters():
-                parameter.requires_grad_(base)
+            for name, module in decoder.named_modules():
+                if isinstance(module, LoRAConv2D):
+                    module.weight.requires_grad_(base)
+                    if module.bias is not None:
+                        module.bias.requires_grad_(False)
+                    module.lora_A.weight.requires_grad_(lora)
+                    module.lora_B.weight.requires_grad_(lora)
+                elif isinstance(module, nn.Conv2d):
+                    if ".lora_A" in name or ".lora_B" in name:
+                        continue
+                    module.weight.requires_grad_(base)
+                    if module.bias is not None:
+                        module.bias.requires_grad_(base)
+                elif isinstance(module, (nn.BatchNorm2d, nn.InstanceNorm2d, nn.GroupNorm)):
+                    for parameter in module.parameters():
+                        parameter.requires_grad_(lora)
         return self
 
     def freeze_lora_base_weights(self):
         return self.set_lora_trainable(lora=True, base=False)
 
     def get_lora_state_dict(self):
-        return self.encoder.get_lora_state_dict()
+        state = dict(self.encoder.get_lora_state_dict())
+        for name, tensor in self.state_dict().items():
+            if name.startswith("decoders.") and (
+                ".lora_A." in name
+                or ".lora_B." in name
+                or name.endswith(".lora_rank")
+                or name.endswith(".lora_alpha")
+            ):
+                state[name] = tensor
+        return state
 
     def load_pretrained_encoder(self, source_state_dict):
         return self.encoder.load_pretrained_encoder(source_state_dict)

@@ -456,3 +456,68 @@ def test_instanseg_factories_share_shallow_to_deep_layer_order():
         rtol=0,
         atol=0,
     )
+
+
+def test_instanseg_lora_decoder_lora_is_disabled_by_default():
+    model = UNet(
+        model_type="instanseg_unet_lora",
+        in_channels=3,
+        layers=[256, 128, 64, 32],
+        out_channels=[[2, 2, 1]],
+        r=4,
+    )
+
+    assert not model.decoder_lora
+    assert not any(isinstance(module, LoRAConv2D) for module in model.decoders.modules())
+
+
+def test_instanseg_lora_decoder_lora_is_trainable_with_encoder():
+    model = UNet(
+        model_type="instanseg_unet_lora",
+        in_channels=3,
+        layers=[256, 128, 64, 32],
+        out_channels=[[2, 2, 1]],
+        r=4,
+        decoder_lora=True,
+    )
+
+    decoder_lora_layers = [
+        module for module in model.decoders.modules()
+        if isinstance(module, LoRAConv2D)
+    ]
+    assert decoder_lora_layers
+    for module in decoder_lora_layers:
+        assert not module.weight.requires_grad
+        assert module.lora_A.weight.requires_grad
+        assert module.lora_B.weight.requires_grad
+
+    encoder_lora_layers = [
+        module for module in model.encoder.modules()
+        if isinstance(module, LoRAConv2D)
+    ]
+    assert encoder_lora_layers
+    assert all(module.lora_A.weight.requires_grad for module in encoder_lora_layers)
+    assert all(module.lora_B.weight.requires_grad for module in encoder_lora_layers)
+
+    model.merge_lora()
+    model.unmerge_lora()
+
+
+def test_decoder_lora_is_passed_from_factory_config():
+    model = build_model_from_dict({
+        "model_str": "instanseg_lora",
+        "dim_in": 3,
+        "dim_coords": 2,
+        "n_sigma": 2,
+        "dim_seeds": 1,
+        "multihead": False,
+        "layers": [32, 64, 128, 256],
+        "out_channels": [[2, 2, 1]],
+        "norm": "BATCH",
+        "dropprob": 0,
+        "r": 2,
+        "decoder_lora": True,
+    })
+
+    assert isinstance(model, InstanSeg_UNetLoRA)
+    assert model.decoder_lora

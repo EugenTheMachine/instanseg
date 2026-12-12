@@ -218,6 +218,7 @@ def build_model_from_dict(build_model_dictionary, random_seed = None):
                 act=build_model_dictionary.get("act", "ReLu"),
                 r=r,
                 alpha=build_model_dictionary.get("lora_alpha"),
+                decoder_lora=bool(build_model_dictionary.get("decoder_lora", False)),
             )
         elif model_str == "unet_v3_lora":
             r = build_model_dictionary.get("r", build_model_dictionary.get("lora_rank", 4))

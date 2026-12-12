@@ -207,7 +207,7 @@ def wait_for_kernel_scheduling(env: dict, max_repushes=15, push_output: str = ""
     Wait for Kaggle to leave QUEUED state, re-pushing the kernel if needed.
 
     Returns the first status that is not QUEUED. If all scheduling attempts
-    remain queued, prints the required error and exits.
+    remain queued, prints an error and exits.
     """
     for repush_number in range(max_repushes + 1):
         for iteration in range(1, 5):
@@ -231,8 +231,7 @@ def wait_for_kernel_scheduling(env: dict, max_repushes=15, push_output: str = ""
         cancellation_verified = cancel_current_kernel_session(env, push_output)
         if not cancellation_verified:
             print(
-                "Cancellation was not fully verified, but retrying with a new kernel version anyway.",
-                file=sys.stderr,
+                "Cancellation could not be fully verified; re-pushing the kernel anyway.",
                 flush=True,
             )
 

@@ -187,6 +187,7 @@ class InstanSegModel:
             "dropout": ("model", "dropout"),
             "embedding_mode": ("model", "embedding_mode"),
             "learning_rate": ("optimizer", "learning_rate"),
+            "lr": ("optimizer", "learning_rate"),
             "weight_decay": ("optimizer", "weight_decay"),
             "momentum": ("optimizer", "momentum"),
             "backbone_lr_mult": ("optimizer", "backbone_lr_mult"),

@@ -129,65 +129,78 @@ def cancel_current_kernel_session(env: dict, push_output: str = "") -> bool:
     from kaggle.api.kaggle_api_extended import KaggleApi
     from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
 
-    for attempt in range(1, 6):
-        session_ids = discover_kernel_session_ids(env, push_output)
-        if not session_ids:
-            print(
-                f"Cancellation check {attempt}/5 could not determine the queued session ID.",
-                file=sys.stderr,
-                flush=True,
-            )
-        else:
-            session_id = max(session_ids)
-            try:
-                api = KaggleApi()
-                api.authenticate()
-                with api.build_kaggle_client() as kaggle:
-                    request = ApiCancelKernelSessionRequest()
-                    request.kernel_session_id = session_id
-                    response = kaggle.kernels.kernels_api_client.cancel_kernel_session(request)
-            except Exception as exc:
+    token = env.get("KAGGLE_API_TOKEN", "")
+    if not token:
+        print("Cannot cancel Kaggle kernel: KAGGLE_API_TOKEN is missing.", file=sys.stderr, flush=True)
+        return False
+
+    previous_token = os.environ.get("KAGGLE_API_TOKEN")
+    os.environ["KAGGLE_API_TOKEN"] = token
+    try:
+        for attempt in range(1, 6):
+            session_ids = discover_kernel_session_ids(env, push_output)
+            if not session_ids:
                 print(
-                    f"Cancellation check {attempt}/5 failed for session {session_id}: {exc}",
+                    f"Cancellation check {attempt}/5 could not determine the queued session ID.",
                     file=sys.stderr,
                     flush=True,
                 )
             else:
-                error_message = getattr(response, "error_message", "")
-                if error_message:
+                session_id = max(session_ids)
+                try:
+                    api = KaggleApi()
+                    api.authenticate()
+                    with api.build_kaggle_client() as kaggle:
+                        request = ApiCancelKernelSessionRequest()
+                        request.kernel_session_id = session_id
+                        response = kaggle.kernels.kernels_api_client.cancel_kernel_session(request)
+                except (Exception, SystemExit) as exc:
                     print(
-                        f"Cancellation check {attempt}/5 failed for session {session_id}: {error_message}",
+                        f"Cancellation check {attempt}/5 failed for session {session_id}: {exc}",
                         file=sys.stderr,
                         flush=True,
                     )
                 else:
-                    print(
-                        f"Cancellation request {attempt}/5 accepted for session {session_id}.",
-                        flush=True,
-                    )
+                    error_message = getattr(response, "error_message", "")
+                    if error_message:
+                        print(
+                            f"Cancellation check {attempt}/5 failed for session {session_id}: {error_message}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"Cancellation request {attempt}/5 accepted for session {session_id}.",
+                            flush=True,
+                        )
 
-                    for verification in range(1, 4):
-                        time.sleep(1)
-                        status_line = get_kernel_status(env)
-                        print_status(status_line)
-                        status_upper = status_line.upper()
-                        if "QUEUED" not in status_upper:
-                            print(
-                                f"Verified previous kernel session {session_id} is no longer queued "
-                                f"(status: {status_line}).",
-                                flush=True,
-                            )
-                            return True
+                        for verification in range(1, 4):
+                            time.sleep(1)
+                            status_line = get_kernel_status(env)
+                            print_status(status_line)
+                            status_upper = status_line.upper()
+                            if "QUEUED" not in status_upper:
+                                print(
+                                    f"Verified previous kernel session {session_id} is no longer queued "
+                                    f"(status: {status_line}).",
+                                    flush=True,
+                                )
+                                return True
 
-        if attempt < 5:
-            time.sleep(1)
+            if attempt < 5:
+                time.sleep(1)
 
-    print(
-        "Could not verify cancellation after 5 checks; proceeding to re-push as the final fallback.",
-        file=sys.stderr,
-        flush=True,
-    )
-    return False
+        print(
+            "Could not verify cancellation after 5 checks; proceeding to re-push as the final fallback.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    finally:
+        if previous_token is None:
+            os.environ.pop("KAGGLE_API_TOKEN", None)
+        else:
+            os.environ["KAGGLE_API_TOKEN"] = previous_token
 
 def wait_for_kernel_scheduling(env: dict, max_repushes=15, push_output: str = "") -> str:
     """
@@ -239,6 +252,7 @@ def wait_for_kernel_scheduling(env: dict, max_repushes=15, push_output: str = ""
 
 def run_and_monitor(poll_interval=60, timeout=1800, push=False):
     token = load_token()
+    os.environ["KAGGLE_API_TOKEN"] = token
     env = os.environ.copy()
     env["KAGGLE_API_TOKEN"] = token
     env["PYTHONIOENCODING"] = "utf-8"

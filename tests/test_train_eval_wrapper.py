@@ -47,7 +47,7 @@ def test_train_eval_wrapper():
             experiment_name=experiment_name,
             train_data_ratio=1.0,
             pre_eval=True,
-            learning_rate=0.002,
+            lr=0.002,
         )
 
         assert isinstance(metrics_history, list), "train() must return metrics history list"

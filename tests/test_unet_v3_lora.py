@@ -379,10 +379,11 @@ def test_instanseg_lora_accepts_prefixed_torchscript_state_dict():
     )
 
     prefixed_state_dict = {
-        "model." + name: tensor
+        "fcn.model." + name: tensor
         for name, tensor in base.state_dict().items()
     }
-    lora.load_pretrained_unet_state_dict(prefixed_state_dict)
+    copied = lora.load_pretrained_unet_state_dict(prefixed_state_dict)
+    assert copied > 0
 
     base_weight = base.encoder[0].conv1[0].weight
     lora_weight = lora.encoder.encoder[0].conv1[0].weight

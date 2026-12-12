@@ -320,9 +320,10 @@ class InstanSegModel:
         self.model = instanseg_loss_instance.initialize_pixel_classifier(
             self.model, MLP_width=flat_cfg.get("mlp_width", 5)
         )
-        checkpoint = load_checkpoint(
-            ckp_path, self.model, device=self.device, strict=False
-        )
+        try:
+            checkpoint = torch.load(ckp_path, map_location=self.device, weights_only=False)
+        except TypeError:
+            checkpoint = torch.load(ckp_path, map_location=self.device)
         source_state_dict = (
             checkpoint.get("model_state_dict")
             if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
@@ -331,10 +332,49 @@ class InstanSegModel:
             else checkpoint
         )
         if hasattr(self.model, "load_pretrained_unet_state_dict"):
-            self.model.load_pretrained_unet_state_dict(source_state_dict)
+            copied = self.model.load_pretrained_unet_state_dict(source_state_dict)
         elif hasattr(self.model, "load_unet_v3_state_dict"):
-            self.model.load_unet_v3_state_dict(source_state_dict)
+            copied = self.model.load_unet_v3_state_dict(source_state_dict)
+        else:
+            copied = self._load_matching_pretrained_weights(source_state_dict)
+        if not copied:
+            raise ValueError(f"No compatible pretrained weights found in {ckp_path}")
+        self._pretrained_weights_loaded = copied
+        get_logger().info(
+            f"Loaded {copied:,} pretrained tensors from {ckp_path} into "
+            f"{self.config['model']['model_name']}"
+        )
         self.model.to(self.device)
+
+    def _load_matching_pretrained_weights(self, source_state_dict) -> int:
+        """Copy compatible tensors from wrapped TorchScript or PyTorch checkpoints."""
+        if hasattr(source_state_dict, "state_dict"):
+            source_state_dict = source_state_dict.state_dict()
+        target = self.model.state_dict()
+        copied = 0
+        with torch.no_grad():
+            for source_name, tensor in source_state_dict.items():
+                candidates = [source_name]
+                pending = [source_name]
+                while pending:
+                    name = pending.pop()
+                    for prefix in ("model.", "unet.", "instanseg.", "module.", "fcn."):
+                        if name.startswith(prefix):
+                            stripped = name[len(prefix):]
+                            if stripped not in candidates:
+                                candidates.append(stripped)
+                                pending.append(stripped)
+                target_name = next((name for name in candidates if name in target), None)
+                if target_name is None:
+                    continue
+                if target[target_name].shape != tensor.shape:
+                    raise ValueError(
+                        f"Incompatible pretrained tensor {target_name}: model has "
+                        f"{tuple(target[target_name].shape)}, checkpoint has {tuple(tensor.shape)}"
+                    )
+                target[target_name].copy_(tensor)
+                copied += 1
+        return copied
 
     def train(self, **kwargs) -> List[Dict[str, Any]]:
         """
@@ -526,7 +566,12 @@ class InstanSegModel:
             else:
                 logger.info("Resume requested but no checkpoint found. Starting model training from scratch.")
         else:
-            if is_mobilenet and flat_cfg.get("pretrained_backbone", False):
+            if getattr(self, "_pretrained_weights_loaded", 0):
+                logger.info(
+                    f"Model initialized from pretrained checkpoint "
+                    f"({self._pretrained_weights_loaded:,} tensors loaded)"
+                )
+            elif is_mobilenet and flat_cfg.get("pretrained_backbone", False):
                 logger.info(
                     "MobileNetV2 initialized with ImageNet-pretrained encoder; "
                     "decoder and output heads initialized from scratch"
@@ -783,7 +828,17 @@ class InstanSegModel:
             image_modality=self.config["preprocessing"].get("image_modality", "auto"),
         )
 
-        split_data = dataset_splits.get(subset, dataset_splits["test"])
+        split_data = dataset_splits.get(subset, ([], [], []))
+        # Explicit validation directories are often used as the held-out test
+        # set in fine-tuning notebooks. Avoid evaluating an empty synthetic
+        # test split when that directory is present.
+        if len(split_data[0]) == 0 and subset == "test":
+            split_data = dataset_splits.get("val", split_data)
+        if len(split_data[0]) == 0:
+            raise ValueError(
+                f"No images were found for evaluation subset '{subset}' in "
+                f"{self.config['meta']['data_dir']}"
+            )
         eval_imgs, eval_msks, eval_meta = split_data
 
         flat_cfg = _flatten_config(self.config)

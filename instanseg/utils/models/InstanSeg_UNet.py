@@ -1286,16 +1286,18 @@ class UNetV3LoRA(InstanSeg_UNet):
         with torch.no_grad():
             for name, tensor in source_state_dict.items():
                 candidates = [name]
-                if name.startswith("encoder."):
-                    candidates.append("encoder.encoder." + name[len("encoder."):])
-                for wrapper in ("model.", "unet.", "instanseg.", "module."):
-                    if name.startswith(wrapper):
-                        stripped = name[len(wrapper):]
-                        candidates.append(stripped)
-                        if stripped.startswith("encoder."):
-                            candidates.append(
-                                "encoder.encoder." + stripped[len("encoder."):]
-                            )
+                pending = [name]
+                while pending:
+                    current = pending.pop()
+                    for wrapper in ("model.", "unet.", "instanseg.", "module.", "fcn."):
+                        if current.startswith(wrapper):
+                            stripped = current[len(wrapper):]
+                            if stripped not in candidates:
+                                candidates.append(stripped)
+                                pending.append(stripped)
+                for candidate in tuple(candidates):
+                    if candidate.startswith("encoder."):
+                        candidates.append("encoder.encoder." + candidate[len("encoder."):])
 
                 target_name = next(
                     (
@@ -1437,16 +1439,18 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
         with torch.no_grad():
             for name, tensor in source_state_dict.items():
                 candidates = [name]
-                if name.startswith("encoder."):
-                    candidates.append("encoder.encoder." + name[len("encoder."):])
-                for wrapper in ("model.", "unet.", "instanseg.", "module."):
-                    if name.startswith(wrapper):
-                        stripped = name[len(wrapper):]
-                        candidates.append(stripped)
-                        if stripped.startswith("encoder."):
-                            candidates.append(
-                                "encoder.encoder." + stripped[len("encoder."):]
-                            )
+                pending = [name]
+                while pending:
+                    current = pending.pop()
+                    for wrapper in ("model.", "unet.", "instanseg.", "module.", "fcn."):
+                        if current.startswith(wrapper):
+                            stripped = current[len(wrapper):]
+                            if stripped not in candidates:
+                                candidates.append(stripped)
+                                pending.append(stripped)
+                for candidate in tuple(candidates):
+                    if candidate.startswith("encoder."):
+                        candidates.append("encoder.encoder." + candidate[len("encoder."):])
 
                 target_name = next(
                     (
@@ -1474,6 +1478,7 @@ class InstanSeg_UNetLoRA(InstanSeg_UNet):
 
         if copied == 0:
             raise ValueError("No compatible ordinary InstanSeg U-Net weights were found")
+        self._pretrained_weights_loaded = copied
         self.freeze_lora_base_weights()
         return copied
 

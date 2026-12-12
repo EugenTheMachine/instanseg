@@ -2,10 +2,13 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import requests
 
 KERNEL_ID = "eugenfromkharkov/instanseg-kaggle-training"
 # DATASET_SOURCE = "eugenfromkharkov/overfit-small-dataset"
@@ -77,7 +80,116 @@ def print_status(status_line: str) -> None:
             flush=True,
         )
 
-def wait_for_kernel_scheduling(env: dict, max_repushes=15) -> str:
+def discover_kernel_session_ids(env: dict, push_output: str = "") -> list[int]:
+    session_ids = set()
+
+    for match in re.findall(
+        r"(?:kernelSessionId|kernel_session_id|session[_ -]?id)[\"']?\s*[:=]\s*[\"']?(?P<id>\d+)",
+        push_output,
+        flags=re.IGNORECASE,
+    ):
+        session_ids.add(int(match))
+
+    for match in re.findall(r"/(?:kernels/)?sessions/(?:[^\d]*(\d+))", push_output):
+        session_ids.add(int(match))
+
+    owner, slug = KERNEL_ID.split("/", 1)
+    urls = [
+        f"https://www.kaggle.com/code/{owner}/{slug}",
+        f"https://www.kaggle.com/api/v1/kernels/status",
+    ]
+    headers = {
+        "Authorization": f"Bearer {env['KAGGLE_API_TOKEN']}",
+        "Accept": "application/json",
+    }
+
+    for url in urls:
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+            if response.status_code != 200:
+                continue
+
+            text = response.text
+            patterns = [
+                r'"(?:kernelSessionId|kernel_session_id|sessionId)"\s*:\s*"?(\d+)"?',
+                r"(?:kernelSessionId|kernel_session_id|sessionId)[\"']?\s*[=:]\s*[\"']?(\d+)",
+                r"/sessions/(\d+)",
+            ]
+            for pattern in patterns:
+                for match in re.findall(pattern, text, flags=re.IGNORECASE):
+                    session_id = int(match)
+                    if session_id > 0:
+                        session_ids.add(session_id)
+        except requests.RequestException as exc:
+            print(f"Could not discover Kaggle kernel session ID: {exc}", file=sys.stderr, flush=True)
+
+    return sorted(session_ids)
+
+def cancel_current_kernel_session(env: dict, push_output: str = "") -> bool:
+    from kaggle.api.kaggle_api_extended import KaggleApi
+    from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+
+    for attempt in range(1, 6):
+        session_ids = discover_kernel_session_ids(env, push_output)
+        if not session_ids:
+            print(
+                f"Cancellation check {attempt}/5 could not determine the queued session ID.",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            session_id = max(session_ids)
+            try:
+                api = KaggleApi()
+                api.authenticate()
+                with api.build_kaggle_client() as kaggle:
+                    request = ApiCancelKernelSessionRequest()
+                    request.kernel_session_id = session_id
+                    response = kaggle.kernels.kernels_api_client.cancel_kernel_session(request)
+            except Exception as exc:
+                print(
+                    f"Cancellation check {attempt}/5 failed for session {session_id}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                error_message = getattr(response, "error_message", "")
+                if error_message:
+                    print(
+                        f"Cancellation check {attempt}/5 failed for session {session_id}: {error_message}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Cancellation request {attempt}/5 accepted for session {session_id}.",
+                        flush=True,
+                    )
+
+                    for verification in range(1, 4):
+                        time.sleep(1)
+                        status_line = get_kernel_status(env)
+                        print_status(status_line)
+                        status_upper = status_line.upper()
+                        if "QUEUED" not in status_upper:
+                            print(
+                                f"Verified previous kernel session {session_id} is no longer queued "
+                                f"(status: {status_line}).",
+                                flush=True,
+                            )
+                            return True
+
+        if attempt < 5:
+            time.sleep(1)
+
+    print(
+        "Could not verify cancellation after 5 checks; proceeding to re-push as the final fallback.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return False
+
+def wait_for_kernel_scheduling(env: dict, max_repushes=15, push_output: str = "") -> str:
     """
     Wait for Kaggle to leave QUEUED state, re-pushing the kernel if needed.
 
@@ -103,11 +215,20 @@ def wait_for_kernel_scheduling(env: dict, max_repushes=15) -> str:
             f"canceling/replacing it and re-pushing (re-push {repush_number + 1}/{max_repushes})...",
             flush=True,
         )
+        cancellation_verified = cancel_current_kernel_session(env, push_output)
+        if not cancellation_verified:
+            print(
+                "Cancellation was not fully verified, but retrying with a new kernel version anyway.",
+                file=sys.stderr,
+                flush=True,
+            )
+
         res = push_kernel(env)
         if res.returncode != 0:
             print(f"Failed to re-push kernel:\n{res.stderr}", file=sys.stderr, flush=True)
             sys.exit(res.returncode)
         print(res.stdout, flush=True)
+        push_output = res.stdout
 
     print(
         "Notebook could not be scheduled due to possible high demand. Please, try again later",
@@ -137,7 +258,7 @@ def run_and_monitor(poll_interval=60, timeout=1800, push=False):
     print("Monitoring execution status...", flush=True)
 
     if push:
-        scheduling_status = wait_for_kernel_scheduling(env)
+        scheduling_status = wait_for_kernel_scheduling(env, push_output=res.stdout)
         if "RUNNING" in scheduling_status.upper():
             time.sleep(poll_interval)
 

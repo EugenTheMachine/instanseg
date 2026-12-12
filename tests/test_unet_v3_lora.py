@@ -192,6 +192,17 @@ def test_config_rank_is_passed_to_lora_model():
     assert model.rank == 2
 
 
+def test_instanseg_config_accepts_fractional_lora_rank():
+    wrapper = object.__new__(InstanSegModel)
+    wrapper.config = {
+        "model": {"r": 1 / 16},
+        "preprocessing": {"train_data_ratio": 0.8},
+        "training": {"val_ratio": 0.1, "test_ratio": 0.1},
+    }
+
+    wrapper._validate_config()
+
+
 def test_explicit_decoder_and_mlp_freezing_policy():
     model = UNet(
         model_type="unet_v3_lora",

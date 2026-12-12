@@ -2,6 +2,7 @@ import os
 import gc
 import copy
 import random
+import math
 import yaml
 import torch
 import numpy as np
@@ -270,8 +271,13 @@ class InstanSegModel:
     def _validate_config(self):
         """Validates configuration parameters."""
         r = self.config["model"].get("r", 4)
-        if isinstance(r, bool) or not isinstance(r, int) or r < 1:
-            raise ValueError(f"r must be a positive integer, got {r!r}")
+        if (
+            isinstance(r, bool)
+            or not isinstance(r, (int, float))
+            or r <= 0
+            or (isinstance(r, float) and not math.isfinite(r))
+        ):
+            raise ValueError(f"r must be a positive integer or float, got {r!r}")
 
         tdr = float(self.config["preprocessing"]["train_data_ratio"])
         if not (0.0 < tdr <= 1.0):

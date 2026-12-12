@@ -57,6 +57,65 @@ def fetch_and_display_logs(env: dict):
     else:
         print("Could not fetch execution logs or logs were empty.", flush=True)
 
+def push_kernel(env: dict) -> subprocess.CompletedProcess:
+    push_cmd = ["kaggle", "kernels", "push", "-p", ".", "--accelerator", "NvidiaTeslaP100"]
+    return subprocess.run(
+        push_cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+def print_status(status_line: str) -> None:
+    try:
+        print(f"[{time.strftime('%H:%M:%S')}] Status: {status_line}", flush=True)
+    except Exception:
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Status: {status_line.encode('ascii', 'replace').decode('ascii')}",
+            flush=True,
+        )
+
+def wait_for_kernel_scheduling(env: dict, max_repushes=15) -> str:
+    """
+    Wait for Kaggle to leave QUEUED state, re-pushing the kernel if needed.
+
+    Returns the first status that is not QUEUED. If all scheduling attempts
+    remain queued, prints the required error and exits.
+    """
+    for repush_number in range(max_repushes + 1):
+        for iteration in range(1, 5):
+            wait_seconds = 0.368 * (2.718 ** iteration)
+            time.sleep(wait_seconds)
+            status_line = get_kernel_status(env)
+            print_status(status_line)
+
+            status_upper = status_line.upper()
+            if "QUEUED" not in status_upper:
+                return status_line
+
+        if repush_number == max_repushes:
+            break
+
+        print(
+            f"Kernel remained queued after the scheduling retries; "
+            f"canceling/replacing it and re-pushing (re-push {repush_number + 1}/{max_repushes})...",
+            flush=True,
+        )
+        res = push_kernel(env)
+        if res.returncode != 0:
+            print(f"Failed to re-push kernel:\n{res.stderr}", file=sys.stderr, flush=True)
+            sys.exit(res.returncode)
+        print(res.stdout, flush=True)
+
+    print(
+        "Notebook could not be scheduled due to possible high demand. Please, try again later",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(1)
+
 def run_and_monitor(poll_interval=60, timeout=1800, push=False):
     token = load_token()
     env = os.environ.copy()
@@ -66,8 +125,7 @@ def run_and_monitor(poll_interval=60, timeout=1800, push=False):
     if push:
         ensure_dataset_source()
         print(f"Triggering execution of kernel '{KERNEL_ID}' on P100 GPU...", flush=True)
-        push_cmd = ["kaggle", "kernels", "push", "-p", ".", "--accelerator", "NvidiaTeslaP100"]
-        res = subprocess.run(push_cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        res = push_kernel(env)
         if res.returncode != 0:
             print(f"Failed to start kernel execution:\n{res.stderr}", file=sys.stderr, flush=True)
             sys.exit(res.returncode)
@@ -78,12 +136,14 @@ def run_and_monitor(poll_interval=60, timeout=1800, push=False):
     start_time = time.time()
     print("Monitoring execution status...", flush=True)
 
+    if push:
+        scheduling_status = wait_for_kernel_scheduling(env)
+        if "RUNNING" in scheduling_status.upper():
+            time.sleep(poll_interval)
+
     while True:
         status_line = get_kernel_status(env)
-        try:
-            print(f"[{time.strftime('%H:%M:%S')}] Status: {status_line}", flush=True)
-        except Exception:
-            print(f"[{time.strftime('%H:%M:%S')}] Status: {status_line.encode('ascii', 'replace').decode('ascii')}", flush=True)
+        print_status(status_line)
 
         status_upper = status_line.upper()
         if "COMPLETE" in status_upper and "RUNNING" not in status_upper:
